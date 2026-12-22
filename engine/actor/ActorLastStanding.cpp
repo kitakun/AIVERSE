@@ -98,7 +98,8 @@ void ActorHost::tickLastStanding(Simulation& sim) {
             // Gear (200 + id) carries its durability like map and building loot; weapons are 100..199. Gear used to
             // fall into the weapon branch and read config_.weapons out of bounds: crate contents (and every later
             // checksum) depended on stray memory, so fps_survival differed between runs and platforms.
-            if(item.type>=200){l.count=1;l.ammo=int32_t(config_.gear.at(item.type-200).durability);}
+            if(isProjectItem(item.type)){}
+            else if(item.type>=200){l.count=1;l.ammo=int32_t(config_.gear.at(item.type-200).durability);}
             else if(item.type>=100){const auto& w=config_.weapons[size_t(item.type-100)];l.count=1;l.ammo=w.magazine;l.reserve=w.reserve;}
             spawnLoot(sim,l);
         }

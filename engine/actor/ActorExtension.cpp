@@ -35,6 +35,8 @@ uint32_t ActorExtensionContext::addBox(world::Bounds bounds) { return host_.addE
 bool ActorExtensionContext::removeBox(uint32_t id) { return host_.removeExtensionBox(sim,id); }
 uint32_t ActorExtensionContext::declareNavRegion(world::Bounds bounds,Vec3 door) { return host_.declareExtensionRegion(sim,bounds,door,setup_); }
 bool ActorExtensionContext::removeNavRegion(uint32_t id) { return !setup_&&host_.removeExtensionRegion(sim,id); }
+uint32_t ActorExtensionContext::spawnLoot(Vec3 pos,int32_t itemId,int32_t count) { return host_.spawnExtensionLoot(sim,pos,itemId,count,setup_); }
+bool ActorExtensionContext::removeLoot(uint32_t id) { return !setup_&&host_.removeExtensionLoot(sim,id); }
 // ---------------------------------------------------------------- host
 uint32_t ActorHost::addExtensionBox(Simulation& sim,world::Bounds b) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
@@ -70,6 +72,33 @@ uint32_t ActorHost::declareExtensionRegion(Simulation& sim,world::Bounds b,Vec3 
 bool ActorHost::removeExtensionRegion(Simulation& sim,uint32_t id) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
     return table&&table->regions.erase(id)>0;
+}
+// Hook 7. Only project items rules.actor.items declares; a refused call changes nothing.
+uint32_t ActorHost::spawnExtensionLoot(Simulation& sim,Vec3 pos,int32_t item,int32_t count,bool setup) {
+    if(!isProjectItem(item)||!config_.items.contains(item)||count<1||count>20)return 0;
+    for(auto c:{pos.x,pos.y,pos.z})if(fxAbs(c)>config_.worldLimit)return 0;
+    Loot l{0,pos,item,count};
+    if(setup){
+        if(setupLoot_.size()>=kMaxLoot)return 0;
+        setupLoot_.push_back(l);return 1;
+    }
+    if(sim.world().countExisting<Loot>()>=kMaxLoot)return 0;
+    l.id=state(sim).nextObject++;spawnLoot(sim,l);return l.id;
+}
+bool ActorHost::removeExtensionLoot(Simulation& sim,uint32_t id) {
+    World& w=sim.world();
+    for(const Entity e:lootEntities(sim)){
+        if(w.tryGetConst<Loot>(e)->id!=id)continue;
+        if(!reportRegionChange(sim,e,world::RegionDirtyKind::Retire))throw std::logic_error("regionOwnership: dirty loot retire rejected");
+        w.destroy(e);return true;
+    }
+    return false;
+}
+void ActorHost::noteInventory(uint8_t slot,int32_t item,int32_t delta,InventoryReason reason) {
+    if(ledgerWanted_&&isProjectItem(item)&&delta&&pendingInventory_.size()<4096)pendingInventory_.push_back({slot,item,delta,reason});
+}
+void ActorHost::noteBagLost(const CharacterRef& a) {
+    if(ledgerWanted_)for(const auto& i:a.bag)noteInventory(a.slot,i.type,-i.count,InventoryReason::Death);
 }
 // buildingRegions_ = generated buildings, setup regions, then the World's tick-time regions in id order.
 bool ActorHost::applyExtensionRegions(const Simulation& sim) {
@@ -117,6 +146,8 @@ void ActorHost::setupExtensions(Simulation& sim,const Json& rules,const Json& ma
     extensions_=actorExtensionsFor(rules,map);
     firstExtensionRegion_=buildingRegions_.size();setupRegionCount_=0;tickRegionIds_.clear();
     extensionRules_.reset();extensionMap_.reset();
+    setupLoot_.clear();pendingInventory_.clear();ledgerWanted_=false;
+    for(const auto& e:extensions_)ledgerWanted_|=bool(e.onInventoryChange);
     if(extensions_.empty())return;
     if(streamManifest_.getBool("async"))throw JsonError("actor extensions: not supported with an async world stream");
     extensionRules_=std::make_shared<const Json>(rules);extensionMap_=std::make_shared<const Json>(map);
@@ -126,6 +157,9 @@ void ActorHost::setupExtensions(Simulation& sim,const Json& rules,const Json& ma
     sim.addStateRestoredHook([this](Simulation& s){syncExtensionCollision(s);});
 }
 void ActorHost::tickExtensions(Simulation& sim) {
+    // Hook 7: inventory changes of this tick, before the commands and every tick.
+    auto changes=std::move(pendingInventory_);pendingInventory_.clear();
+    for(const auto& c:changes)for(auto& e:extensions_)if(e.onInventoryChange){ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.onInventoryChange(ctx,c.slot,c.item,c.delta,c.reason);}
     // Hook 4: commands consumed from the characters' stored inputs earlier in this tick, before any extension tick.
     auto pending=std::move(pendingCommands_);pendingCommands_.clear();
     for(const auto& p:pending){

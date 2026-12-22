@@ -31,7 +31,7 @@ std::vector<Loot> ActorHost::buildMapBuildings(const Json& map) {
             Random g(uint64_t(seed),0x100f);auto spots=layout->lootSpots;
             for(size_t k=0;k<items.size();++k){
                 auto type=items[k].integer(0);
-                if(!((type>=1&&type<=9)||(type>=100&&type<100+int64_t(config_.weapons.size()))||(type>=200&&config_.gear.contains(type-200))))throw JsonError(path+".loot["+std::to_string(k)+"]: invalid item type");
+                if(!config_.lootTypeValid(type))throw JsonError(path+".loot["+std::to_string(k)+"]: invalid item type");
                 // One draw per statement: the operands of `+` are unsequenced, so gcc on x86-64 drew the offsets before
                 // the spot and clang / arm64 the other way round (fps_survival checksums differed between platforms).
                 const auto& base=spots[g.below(uint32_t(spots.size()))];
@@ -39,7 +39,8 @@ std::vector<Loot> ActorHost::buildMapBuildings(const Json& map) {
                 const Real dz=g.unit()-Real::fromRatio(1,2);
                 auto spot=base+Vec3{dx,Real::fromRatio(1,100),dz};
                 Loot l{0,spot,int32_t(type),1};
-                if(type>=200)l.ammo=int32_t(config_.gear.at(type-200).durability);
+                if(isProjectItem(type)){}
+                else if(type>=200)l.ammo=int32_t(config_.gear.at(type-200).durability);
                 else if(type>=100){l.ammo=config_.weapons[size_t(type-100)].magazine;l.reserve=config_.weapons[size_t(type-100)].reserve;}
                 loot.push_back(l);
             }

@@ -65,6 +65,16 @@ struct Config {
     // motor. The motor's speed, jumpSpeed and gravity still apply; absent = the plain motor, unchanged bytes.
     std::optional<lib::mechanics::LocomotionModeConfig> locomotion;
     std::vector<Item> crate;
+    // Hook 7: rules.actor.items (requires mechanics.enabled): project items 300..399 by id. Empty = none, unchanged bytes.
+    std::map<int32_t,ProjectItem> items;
+    bool lootTypeValid(int64_t t) const {
+        return (t>=1&&t<=9)||(t>=100&&t<100+int64_t(weapons.size()))||(t>=200&&t<300&&gear.contains(int32_t(t-200)))||(isProjectItem(t)&&items.contains(int32_t(t)));
+    }
+    bool bagItemValid(int32_t type,int32_t count) const {
+        if(count<1||count>20)return false;
+        if(type>=1&&type<=9)return true;
+        const auto it=items.find(type);return isProjectItem(type)&&it!=items.end()&&count<=it->second.maxStack;
+    }
     // Opt-in `fps.gear` (gear-tiers package): tiered helmets / vests / backpacks as loot type 200 + id.
     lib::systems::GearCatalog gear;
     // Opt-in `fps.vehicleTypes` (vehicle-controllers JSON): map vehicles with a `type` drive with the package's
@@ -321,6 +331,15 @@ private:
     void tickExtensions(Simulation&);
     struct PendingExtensionCommand{uint8_t slot;uint16_t id,arg;};
     std::vector<PendingExtensionCommand> pendingCommands_;   // consumed from the characters' inputs in tick(), delivered in tickExtensions() of the same tick; empty between ticks
+    // Hook 7: project item loot and ledger.
+    uint32_t spawnExtensionLoot(Simulation&,Vec3 pos,int32_t item,int32_t count,bool setup);
+    bool removeExtensionLoot(Simulation&,uint32_t id);
+    void noteInventory(uint8_t slot,int32_t item,int32_t delta,InventoryReason reason);   // queues for onInventoryChange (project items only; inert without a ledger extension)
+    void noteBagLost(const CharacterRef& a);                                                // the bag is about to be replaced: Death entries for its project items
+    struct PendingInventory{uint8_t slot;int32_t item,delta;InventoryReason reason;};
+    std::vector<PendingInventory> pendingInventory_;   // transient of the tick (cleared at its start), delivered in tickExtensions()
+    std::vector<Loot> setupLoot_;                      // loot extensions asked for in setup, spawned at the end of setupSystems
+    bool ledgerWanted_=false;                          // some active extension has onInventoryChange
     uint64_t droppedCommands_=0;                              // diagnostic only (not state): commands no extension accepted
     void hashExtensions(const Simulation&,Hasher&) const;
     bool serializeExtensions(Simulation&,Archive&);

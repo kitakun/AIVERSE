@@ -1558,7 +1558,12 @@ struct App {
             if(actor.health<=0)ImGui::TextUnformatted(lang.tr("actor.dead").c_str());
             if(actor.activeAction!=actor::Action::None){auto remaining=std::max(0,int(actor.actionUntil)-int(client->snapshot().tick));ImGui::TextUnformatted(lang.tr("actor.action",i18n::Args().num("seconds",(remaining+int(config.tickRate)-1)/int(config.tickRate))).c_str());}
             ImGui::PushTextWrapPos(580);ImGui::TextUnformatted(lang.tr("actor.systems.controls").c_str());ImGui::PopTextWrapPos();
-            if(held("ShowInventory"))for(auto item:actor.bag)ImGui::TextUnformatted(lang.tr("actor.item",i18n::Args().str("name",lang.tr("actor.item."+std::to_string(item.type))).num("count",item.count)).c_str());
+            if(held("ShowInventory"))for(auto item:actor.bag){
+                std::string name;   // hook 7: project items are named by rules.actor.items (nameKey through the lang table, else the plain name)
+                if(const auto it=config.items.find(item.type);actor::isProjectItem(item.type)&&it!=config.items.end())name=!it->second.nameKey.empty()?lang.tr(it->second.nameKey):it->second.name;
+                else name=lang.tr("actor.item."+std::to_string(item.type));
+                ImGui::TextUnformatted(lang.tr("actor.item",i18n::Args().str("name",name).num("count",item.count)).c_str());
+            }
             if(config.mode=="bomb")ImGui::TextUnformatted(lang.tr("actor.round",i18n::Args().num("round",client->snapshot().round).num("a",client->snapshot().match.scoreA).num("b",client->snapshot().match.scoreB).num("bomb",client->snapshot().match.planted?std::max(0,int(client->snapshot().match.bombExplodes)-int(client->snapshot().tick))/int(config.tickRate):0)).c_str());
         }
         for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {

@@ -154,8 +154,8 @@ Config readConfig(const Json& root) {
     if(j.has("crate")){
         if(!j["crate"].isArray()||j["crate"].size()>16)throw JsonError("actor.crate: expected at most 16 items");
         for(const auto& item:j["crate"].items()){
-            auto type=integer(item,"type",0,1,255),count=integer(item,"count",1,1,20);
-            if(!((type>=1&&type<=9)||(type>=100&&type<100+int64_t(c.weapons.size()))||type>=200))throw JsonError("actor.crate: invalid item type "+std::to_string(type));
+            auto type=integer(item,"type",0,1,399),count=integer(item,"count",1,1,20);
+            if(!((type>=1&&type<=9)||(type>=100&&type<100+int64_t(c.weapons.size()))||(type>=200&&type<300)||isProjectItem(type)))throw JsonError("actor.crate: invalid item type "+std::to_string(type));
             c.crate.push_back({int32_t(type),int32_t(count)});
         }
     }else if(c.lastStanding)c.crate={{2,1},{1,2},{8,1},{9,3}};
@@ -182,7 +182,27 @@ Config readConfig(const Json& root) {
         c.gear=lib::systems::readGearCatalog(j["gear"],"actor.gear");
         for(const auto& [id,g]:c.gear)if(id>55)throw JsonError("actor.gear: ids must be 1..55 (loot type 200 + id)");
     }
-    for(auto item:c.crate)if(item.type>=200&&!c.gear.contains(item.type-200))throw JsonError("actor.crate: unknown gear "+std::to_string(item.type-200));
+    if(j.has("items")){
+        if(!c.systems.enabled)throw JsonError("actor.items: requires mechanics.enabled");
+        const auto& list=j["items"];
+        if(!list.isArray()||list.size()>100)throw JsonError("actor.items: expected an array of at most 100 items");
+        for(size_t k=0;k<list.size();++k){
+            const auto& e=list[k];const std::string path="actor.items["+std::to_string(k)+"]";
+            if(!e.isObject())throw JsonError(path+": expected object");
+            for(const auto& [key,value]:e.members()){(void)value;if(key!="id"&&key!="name"&&key!="nameKey"&&key!="maxStack"&&key!="weight")throw JsonError(path+": unknown key '"+key+"'");}
+            if(!e.has("id"))throw JsonError(path+".id: required (300..399)");
+            const auto id=integer(e,"id",0,kProjectItemFirst,kProjectItemLast);
+            if(c.items.contains(int32_t(id)))throw JsonError(path+".id: duplicate item id "+std::to_string(id));
+            ProjectItem p;p.name=e.getStr("name","");p.nameKey=e.getStr("nameKey","");
+            if((p.name.empty()&&p.nameKey.empty())||p.name.size()>48||p.nameKey.size()>96)throw JsonError(path+".name: expected a name of 1..48 characters (or a nameKey)");
+            p.maxStack=int32_t(integer(e,"maxStack",1,1,20));p.weight=int32_t(integer(e,"weight",0,0,100));
+            c.items[int32_t(id)]=std::move(p);
+        }
+    }
+    for(auto item:c.crate){
+        if(item.type>=200&&item.type<300&&!c.gear.contains(item.type-200))throw JsonError("actor.crate: unknown gear "+std::to_string(item.type-200));
+        if(isProjectItem(item.type)&&!c.items.contains(item.type))throw JsonError("actor.crate: unknown project item "+std::to_string(item.type));
+    }
     if(j.has("bots")){if(!j["bots"].isObject())throw JsonError("actor.bots: expected object");c.bots=j["bots"];}
     if(j.has("vehicleTypes")){
         if(!c.systems.enabled)throw JsonError("actor.vehicleTypes: requires mechanics.enabled");
@@ -468,8 +488,8 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
     // Extensions run last in the actor stage, at the tick boundary: no actor system is iterating when they change collision.
     if(!extensions_.empty()){
         SystemAccess access=SystemAccess::named("actor.extensions");
-        access.read<CharacterId,CharacterBody,CharacterHealth,CharacterControl,Projectile,Vehicle,Loot>()
-            .readResource<CharacterIndex,State>().writeResource<ActorExtensionBoxes>().changesStructure().hasOrderedEffects();
+        access.read<CharacterId,CharacterBody,CharacterHealth,CharacterInventory,CharacterControl,Projectile,Vehicle>().write<Loot>()
+            .readResource<CharacterIndex>().writeResource<State,ActorExtensionBoxes,world::RegionDirtyQueue>().changesStructure().hasOrderedEffects();
         for(const auto& e:extensions_)if(e.access)access.include(e.access());
         sim.addSystem(std::move(access),[](Simulation& s){
             ActorHost& actor=host(s);
@@ -531,6 +551,7 @@ void ActorHost::shoot(Simulation& sim,CharacterRef p) {
 }
 // ---------------------------------------------------------------- tick
 void ActorHost::tick(Simulation& sim) {
+    pendingInventory_.clear();   // hook 7: this tick's inventory changes, delivered by tickExtensions of the same tick
     auto& s=state(sim);if(s.winner)return;
     // Programmed and ordinary projectiles have already advanced in the preceding stages.
     if(config_.systems.enabled)tickSystems(sim);
@@ -554,7 +575,7 @@ void ActorHost::tick(Simulation& sim) {
                 CharacterSnapshot fresh;fresh.slot=a.slot;fresh.team=a.team;fresh.kills=a.kills;fresh.lastSequence=a.lastSequence;
                 fresh.armor=config_.systems.startArmor;fresh.money=config_.systems.startMoney;
                 fresh.life=a.life+1;fresh.pos=spawns_[a.slot-1];equipInitial(fresh);
-                assign(a,fresh);
+                noteBagLost(a);assign(a,fresh);
                 if(!reportRegionMoveIfCrossed(sim,a.entity))
                     throw std::logic_error("regionOwnership: deathmatch respawn boundary dirty report failed");
             } else {skydive(sim,a);continue;}   // a body in the air keeps falling (last-standing match)
@@ -692,7 +713,7 @@ bool ActorHost::validatePortableWorld(const World& w,uint32_t tick)const{
            v.weaponIndex>=config_.weapons.size()||v.bag.size()>24||v.actionTarget>n||
            uint32_t(v.activeAction)>uint32_t(Action::Vault)||v.owned>15||
            v.armor<0||v.armor>100||v.health<0||v.health>100||v.money<0||v.money>16000)return false;
-        for(const auto& item:v.bag)if(item.type<1||item.type>9||item.count<1||item.count>20)return false;
+        for(const auto& item:v.bag)if(!config_.bagItemValid(item.type,item.count))return false;
         const auto& m=v.melee;
         return v.lockTarget<=n&&m.attack>=0&&m.attack<=1&&m.queued>=0&&m.queued<=1&&
             m.started<=m.lastTick&&m.queuedAt<=m.lastTick&&m.hitTargets.size()<=n&&
@@ -838,7 +859,7 @@ bool ActorHost::serializeState(Simulation& sim,Archive& archive) {
     }
     auto validCharacter=[&](const CharacterSnapshot& actor){
         if(actor.weaponIndex>=config_.weapons.size()||actor.slot==0||actor.slot>n||actor.bag.size()>24||actor.actionTarget>n||uint32_t(actor.activeAction)>uint32_t(Action::Vault)||actor.owned>15||actor.armor<0||actor.armor>100||actor.health<0||actor.health>100||actor.money<0||actor.money>16000)return false;
-        for(auto item:actor.bag)if(item.type<1||item.type>9||item.count<1||item.count>20)return false;
+        for(auto item:actor.bag)if(!config_.bagItemValid(item.type,item.count))return false;
         const auto& m=actor.melee;
         if(actor.lockTarget>n||m.attack<0||m.attack>1||m.queued<0||m.queued>1||m.started>m.lastTick||m.queuedAt>m.lastTick||m.hitTargets.size()>n||
            !std::is_sorted(m.hitTargets.begin(),m.hitTargets.end())||std::adjacent_find(m.hitTargets.begin(),m.hitTargets.end())!=m.hitTargets.end()||

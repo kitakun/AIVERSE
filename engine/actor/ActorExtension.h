@@ -59,6 +59,13 @@ public:
     // tick, after any number of boxes / regions changed.
     uint32_t declareNavRegion(world::Bounds bounds,Vec3 door);
     bool removeNavRegion(uint32_t id);   // tick-declared regions only; false for a setup region or an unknown id
+    // Hook 7: a loot object holding a project item (id 300..399 declared in rules.actor.items; count 1..20). Returns the loot id
+    // (ascending, never reused), 0 when refused: unknown or out-of-range item, bad count, position outside the world limit, loot
+    // limit reached. Tick: the object exists at once and is World state (hashed, saved, rolled back, replicated like map loot).
+    // Setup: spawned after the map's own loot, in call order; the id is not known yet, so the return value is only nonzero/zero
+    // (1 on success) and removeLoot cannot name it. The host's extension system already declares write access to Loot.
+    uint32_t spawnLoot(Vec3 pos,int32_t itemId,int32_t count=1);
+    bool removeLoot(uint32_t id);   // tick only; false for an unknown id (loot someone picked up is gone)
 private:
     friend class ActorHost;
     ActorExtensionContext(ActorHost& host,Simulation& s,const Json& r,const Json& m,bool setup):sim(s),rules(r),map(m),host_(host),setup_(setup) {}
@@ -90,6 +97,8 @@ bool decodeExtensionTable(const std::string& bytes,ActorExtensionTable& out);
 bool applyExtensionBoxes(world::SpatialWorld& collision,const std::map<uint32_t,world::Bounds>& boxes);
 // What the server replicates per player: the table record and the extension sub-records keyed (extension index << 16 | id).
 struct ActorExtensionNet { std::string table;std::map<uint32_t,std::string> records; };
+// Hook 7: why a project item entered or left an inventory. Consumed is reserved: the engine never consumes project items.
+enum class InventoryReason:uint8_t { Pickup=1,Drop=2,Consumed=3,Death=4 };
 // One project feature, as a registration record (like game::HostSystemsKind): plain data and callbacks over the World, no class
 // hierarchy (tools/ecs/check_ecs.py forbids `virtual` in simulation code). The record is stateless; extension state is World data.
 // Every callback except `name` is optional.
@@ -112,6 +121,12 @@ struct ActorExtension {
     // onCommand runs in the tick context (addBox / removeBox / rng / sim); declare World writes in `access`.
     std::vector<uint16_t> commands;
     std::function<void(ActorExtensionContext&,uint8_t slot,uint16_t commandId,uint16_t arg)> onCommand;
+    // Hook 7: project item ledger. Called for items 300..399 only, at the tick boundary of the tick that changed the inventory
+    // (after the `actor` system, before onCommand and every extension `tick`), in the order the changes happened. delta > 0: the
+    // slot gained that many (Pickup); delta < 0: lost them (Drop onto the ground, or Death: the bag is replaced when the character
+    // respawns / a bomb round resets). The queue is a transient of the tick, not state: a rollback re-simulation re-delivers it.
+    // To read the carried totals instead, query CharacterInventory::bag of CharacterIndex::bySlot[slot-1] through ctx.sim.
+    std::function<void(ActorExtensionContext&,uint8_t slot,int32_t itemId,int32_t delta,InventoryReason reason)> onInventoryChange;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.

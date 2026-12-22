@@ -2,6 +2,7 @@
 #include "engine/mechanics/world/SpatialWorld.h"
 #include "engine/core/Archive.h"
 #include "engine/sim/ProjectileProgram.h"
+#include <string>
 namespace aiverse::actor {
 enum class Action:uint8_t { None, Frag, Smoke, Flash, Heal, Interact, Drop, Buy, Plant, Attach, Vault,
     // Project extension command (hook 4, ActorExtension.h): argument = commandId<<16 | arg16. Never touches the body; the host
@@ -9,6 +10,11 @@ enum class Action:uint8_t { None, Frag, Smoke, Flash, Heal, Interact, Drop, Buy,
     Extension=64 };
 enum class ItemKind:int32_t { Medkit=1,Armor,Frag,Smoke,Flash,Scope,Suppressor,Magazine,Ammo };
 struct Item { int32_t type=0,count=0; bool operator==(const Item&)const=default; };
+// Hook 7: project items. Ids 300..399 are carried items the engine treats as inert inventory entries (pick up, drop, stack,
+// save, replicate, list in the HUD); no engine rule consumes, uses, buys, attaches or equips them. Described by rules.actor.items.
+constexpr int32_t kProjectItemFirst=300,kProjectItemLast=399;
+inline bool isProjectItem(int64_t type){return type>=kProjectItemFirst&&type<=kProjectItemLast;}
+struct ProjectItem { std::string name,nameKey;int32_t maxStack=1,weight=0; };
 inline void io(Archive& ar,Item& v){ar(v.type,v.count);}
 struct SystemsConfig {
     bool enabled=false,knockdown=false;

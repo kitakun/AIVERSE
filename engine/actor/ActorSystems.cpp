@@ -15,9 +15,14 @@ Vec3 position(const Json& j) {
 bool near(Vec3 a,Vec3 b,Real radius){return (a-b).lengthSq()<=radius*radius;}
 bool inside(Vec3 p,const world::Bounds& b){return p.x>=b.min.x&&p.x<=b.max.x&&p.y>=b.min.y&&p.y<=b.max.y&&p.z>=b.min.z&&p.z<=b.max.z;}
 std::optional<lib::gameplay::ItemType> item(int64_t id){if(id<1||id>9)return {};return lib::gameplay::ItemType{id,20,1,0};}
-bool bag(std::vector<Item>& bag,int32_t type,int32_t count,size_t slots=12) {
+// `catalog` (rules.actor.items): project items 300..399 are valid entries with their own stack size and weight.
+bool bag(std::vector<Item>& bag,int32_t type,int32_t count,size_t slots=12,const std::map<int32_t,ProjectItem>* catalog=nullptr) {
     std::vector<lib::gameplay::ItemStack> items;for(auto i:bag)items.push_back({i.type,i.count});
-    auto result=count>0?lib::gameplay::addItem(items,{slots,100},{type,count},item):lib::gameplay::removeItem(items,{type,-count});
+    auto lookup=[&](int64_t id)->std::optional<lib::gameplay::ItemType>{
+        if(isProjectItem(id)){if(!catalog)return {};const auto it=catalog->find(int32_t(id));if(it==catalog->end())return {};return lib::gameplay::ItemType{id,it->second.maxStack,it->second.weight,0};}
+        return item(id);
+    };
+    auto result=count>0?lib::gameplay::addItem(items,{slots,100},{type,count},lookup):lib::gameplay::removeItem(items,{type,-count});
     if(!result)return false;
     bag.clear();
     for(auto i:items)bag.push_back({int32_t(i.type),int32_t(i.count)});
@@ -51,9 +56,10 @@ void ActorHost::setupSystems(Simulation& sim,const Json& map) {
     array("loot",kMaxLoot);array("vehicles",kMaxVehicles);
     for(const auto& j:map["loot"].items()) {
         auto type=j.getInt("type"),count=j.getInt("count",1);
-        if(!((type>=1&&type<=9)||(type>=100&&type<100+int64_t(config_.weapons.size()))||(type>=200&&config_.gear.contains(type-200)))||count<1||count>20)throw JsonError("actor loot: invalid type or count");
+        if(!config_.lootTypeValid(type)||count<1||count>20)throw JsonError("actor loot: invalid type or count");
         Loot l{s.nextObject++,position(j["pos"]),int32_t(type),int32_t(count)};
-        if(type>=200){l.count=1;l.ammo=int32_t(config_.gear.at(type-200).durability);}
+        if(isProjectItem(type)){}
+        else if(type>=200){l.count=1;l.ammo=int32_t(config_.gear.at(type-200).durability);}
         else if(type>=100){l.count=1;l.ammo=config_.weapons[size_t(type-100)].magazine;l.reserve=config_.weapons[size_t(type-100)].reserve;}
         spawnLoot(sim,l);
     }
@@ -63,6 +69,8 @@ void ActorHost::setupSystems(Simulation& sim,const Json& map) {
         if(collision_.blocked({v.pos-Vec3{1_fx,{},2_fx},v.pos+Vec3{1_fx,2_fx,2_fx}}))throw JsonError("actor vehicle spawn intersects collision");
         spawnVehicle(sim,v);
     }
+    for(const auto& q:setupLoot_){Loot l=q;l.id=s.nextObject++;spawnLoot(sim,l);}   // hook 7: loot extensions asked for in setup, after the map's own
+    setupLoot_.clear();
     s.match.start=ticks(sim);initialLoot_=loot(sim);initialVehicles_=vehicles(sim);
 }
 void ActorHost::damage(Simulation& sim,uint8_t source,CharacterRef target,int32_t amount,bool head) {
@@ -204,7 +212,17 @@ void ActorHost::action(Simulation& sim,CharacterRef a,Action kind,uint32_t argum
         return;
     }
     if(kind==Action::Drop) {
-        if(w.countExisting<Loot>()>=kMaxLoot||!(a.owned&(1u<<a.weaponIndex)))return;
+        if(w.countExisting<Loot>()>=kMaxLoot)return;
+        // Hook 7: Drop with a project item id as argument drops that item (everything carried of it, at most one loot object's 20);
+        // without a weapon in hand, Drop with no usable argument drops the first project item carried. A weapon in hand is dropped as before.
+        int32_t projectType=isProjectItem(argument)?int32_t(argument):0;
+        if(!projectType&&!(a.owned&(1u<<a.weaponIndex)))for(const auto& i:a.bag)if(isProjectItem(i.type)){projectType=i.type;break;}
+        if(projectType){
+            int32_t carried=0;for(const auto& i:a.bag)if(i.type==projectType)carried+=i.count;
+            const int32_t n=std::min(carried,20);if(n<1||!bag(a.bag,projectType,-n))return;
+            spawnLoot(sim,{s.nextObject++,a.pos,projectType,n});noteInventory(a.slot,projectType,-n,InventoryReason::Drop);return;
+        }
+        if(!(a.owned&(1u<<a.weaponIndex)))return;
         spawnLoot(sim,{s.nextObject++,a.pos,100+a.weaponIndex,1,a.ammo,a.reserve,a.attachments[a.weaponIndex]});a.owned&=uint8_t(~(1u<<a.weaponIndex));a.ammo=a.reserve=0;a.attachments[a.weaponIndex]=0;a.reloadUntil=0;return;
     }
     if(kind==Action::Attach){if(argument<6||argument>8||!(a.owned&(1u<<a.weaponIndex)))return;auto bit=uint8_t(1u<<(argument-6));if(!(a.attachments[a.weaponIndex]&bit)&&bag(a.bag,int32_t(argument),-1))a.attachments[a.weaponIndex]|=bit;return;}
@@ -262,7 +280,7 @@ void ActorHost::action(Simulation& sim,CharacterRef a,Action kind,uint32_t argum
         if(l.type>=100&&l.type<200){auto index=uint32_t(l.type-100);if(a.owned&(1u<<index))continue;a.owned|=uint8_t(1u<<index);a.storedAmmo[index]=l.ammo;a.storedReserve[index]=l.reserve;a.attachments[index]=l.attachments;if(a.weaponIndex==index){a.ammo=l.ammo;a.reserve=l.reserve;}}
         else if(l.type==2){a.armor=100;}
         else if(l.type==9){a.reserve=std::min(100000,a.reserve+30*l.count);}
-        else if(l.type>=200){
+        else if(l.type>=200&&l.type<300){
             auto* loadout=gear(sim,a.slot);if(!loadout)continue;
             lib::systems::GearPiece piece{l.type-200,l.ammo};
             auto previous=lib::systems::equipGear(config_.gear,*loadout,piece);if(!previous)continue;
@@ -270,7 +288,8 @@ void ActorHost::action(Simulation& sim,CharacterRef a,Action kind,uint32_t argum
         }
         else{
             const auto* loadout=gear(sim,a.slot);
-            if(!bag(a.bag,l.type,l.count,size_t(std::min<int64_t>(24,12+(loadout?lib::systems::gearCapacity(config_.gear,*loadout):0)))))continue;
+            if(!bag(a.bag,l.type,l.count,size_t(std::min<int64_t>(24,12+(loadout?lib::systems::gearCapacity(config_.gear,*loadout):0))),&config_.items))continue;
+            if(isProjectItem(l.type))noteInventory(a.slot,l.type,l.count,InventoryReason::Pickup);
         }
         if(!reportRegionChange(sim,e,world::RegionDirtyKind::Retire))
             throw std::logic_error("regionOwnership: dirty loot retire rejected");
@@ -402,7 +421,7 @@ void ActorHost::tickSystems(Simulation& sim) {
         int scoreA=s.match.scoreA,scoreB=s.match.scoreB;s.match={};s.match.start=now;s.match.scoreA=scoreA;s.match.scoreB=scoreB;s.match.carrier=0;++s.round;
         forEachCharacter(sim,[&](CharacterRef a){
             CharacterSnapshot fresh;fresh.slot=a.slot;fresh.team=a.team;fresh.life=a.life+1;fresh.money=a.money;fresh.kills=a.kills;fresh.lastSequence=a.lastSequence;
-            fresh.pos=spawns_[a.slot-1];equipInitial(fresh);fresh.armor=c.startArmor;
+            noteBagLost(a);fresh.pos=spawns_[a.slot-1];equipInitial(fresh);fresh.armor=c.startArmor;
             assign(a,fresh);
             if(!reportRegionMoveIfCrossed(sim,a.entity))
                 throw std::logic_error("regionOwnership: bomb respawn dirty report failed");

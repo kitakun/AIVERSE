@@ -338,6 +338,14 @@ Map arrays: `loot` (`pos`, `type`, `count`), `vehicles` (`pos`, optional `speed`
 `ladders` and `bombSites` (`min`, `max`). Collider `penetration` is an optional
 positive cost; absent means impenetrable. Item IDs: 1 medkit, 2 armor, 3 frag,
 4 smoke, 5 flash, 6 scope, 7 suppressor, 8 magazine, 9 ammo; 100–103 are weapons.
+Project items (ids 300–399): `actor.items` (requires `mechanics.enabled`) is an array of
+`{id, name, maxStack?, weight?, nameKey?}`; `id` 300..399 and unique, `maxStack` 1..20 (default 1), `weight` 0..100 (default 0,
+counted against the bag's weight limit of 100), `name` 1..48 characters (or `nameKey`, a lang key the inventory HUD resolves).
+Only declared ids are valid: map `loot`, `actor.crate`, building `loot`, pickups and snapshots refuse the others. They are inert
+inventory entries: Interact picks them up from loot objects, Drop with the id as argument (or Drop with no weapon in hand) puts
+everything carried of that id back as one loot object (at most 20), and no rule consumes, uses, buys, attaches or equips them.
+An actor extension spawns them with `ActorExtensionContext::spawnLoot(pos,itemId,count)` and watches the inventory with
+`ActorExtension::onInventoryChange` (see `engine/actor/ActorExtension.h`). Dying (respawn) empties the bag.
 Bounds: 256 projectiles, 256 loot objects, 32 vehicles, 12 inventory stacks.
 Snapshots carry at most 128 nearby projectiles and loot objects, plus 32 vehicles;
 latest-message transport is bounded to 128 KiB. Snapshots are delta-compressed (above); interest filtering still decides what is sent.

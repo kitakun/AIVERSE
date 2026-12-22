@@ -124,7 +124,8 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
     const auto* loadout=gear(sim,a.slot);
     for(const auto& l:loot(sim)){
         auto d=(l.pos-a.pos).lengthSq();if(d>best)continue;bool useful=false;
-        if(l.type>=200){if(loadout){lib::systems::GearPiece piece{l.type-200,l.ammo};auto it=config_.gear.find(piece.def);
+        if(isProjectItem(l.type)){}   // inert carried items: no bot goal
+        else if(l.type>=200){if(loadout){lib::systems::GearPiece piece{l.type-200,l.ammo};auto it=config_.gear.find(piece.def);
             if(it!=config_.gear.end()){auto cur=loadout->slots.find(it->second.slot);useful=lib::systems::betterGear(config_.gear,piece,cur==loadout->slots.end()?nullptr:&cur->second);}}}
         else if(l.type>=100)useful=!(a.owned&(1u<<uint32_t(l.type-100)));
         else useful=l.type==1||l.type==9||(l.type==2&&a.armor<50);

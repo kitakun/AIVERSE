@@ -16,7 +16,7 @@ Bytes inputPacket(actor::Input input){std::string s;Archive a(&s);Message type=M
 bool validCharacter(const actor::CharacterSnapshot& a) {
     if(a.weaponIndex>=4||a.bag.size()>24||a.armor<0||a.armor>100||a.money<0||a.money>16000||a.owned>15)return false;
     for(int i=0;i<4;++i)if(a.storedAmmo[i]<0||a.storedAmmo[i]>1500||a.storedReserve[i]<0||a.storedReserve[i]>100000)return false;
-    for(auto item:a.bag)if(item.type<1||item.type>9||item.count<1||item.count>20)return false;
+    for(auto item:a.bag)if(item.count<1||item.count>20||!((item.type>=1&&item.type<=9)||actor::isProjectItem(item.type)))return false;
     return a.slot>0&&a.slot<=200&&a.team>0&&a.health>=0&&a.health<=100&&a.ammo>=0&&a.ammo<=1500&&a.reserve>=0&&a.reserve<=100000&&
         fxAbs(a.pos.x)<=100000_fx&&fxAbs(a.pos.y)<=100000_fx&&fxAbs(a.pos.z)<=100000_fx;
 }

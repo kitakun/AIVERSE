@@ -287,6 +287,111 @@ void extensionTickNav() {
     std::printf("actor extension tick nav: 200 boxes + 20 regions -> %llu navmesh rebuild(s)\n",(unsigned long long)(massHost.navigationRebuilds()-before));
     std::puts("actor extension tick nav passed");
 }
+// Hook 7: project items 300..399 (rules.actor.items), loot spawned by an extension, the inventory ledger.
+struct ItemLogEntry{uint32_t tick,slot;int32_t item,delta;uint8_t reason;bool operator==(const ItemLogEntry&)const=default;};
+std::vector<ItemLogEntry> itemLog;std::vector<uint32_t> itemSpawns;   // ledger deliveries; ids / refusals of the tick-time spawns
+actor::ActorExtension itemsExtension() {
+    actor::ActorExtension e;e.name="test.items";
+    e.wants=[](const Json&,const Json& map){return map["testItems"].isObject();};
+    e.setup=[](actor::ActorSetupContext& c){
+        CHECK(c.spawnLoot(roomAt(0,0.01,20),301,2)==1);                 // setup: queued, spawned after the map's own loot
+        CHECK(c.spawnLoot(roomAt(0,0.01,20),399,1)==0&&c.spawnLoot(roomAt(0,0.01,20),5,1)==0&&c.spawnLoot(roomAt(0,0.01,20),301,0)==0);
+        CHECK(!c.removeLoot(1));                                         // tick only
+    };
+    e.tick=[](actor::ActorTickContext& c){
+        if(c.tick()==10){
+            const auto a=c.spawnLoot(roomAt(1,0.01,8),301,3),b=c.spawnLoot(roomAt(-1,0.01,8),302,1);
+            itemSpawns={a,b,c.spawnLoot(roomAt(1,0.01,8),399,1),c.spawnLoot(roomAt(1,0.01,8),301,21),c.spawnLoot(roomAt(1,0.01,8),100,1),c.spawnLoot(roomAt(1e6,0,0),301,1)};
+        }
+        if(c.tick()==60){const auto id=c.spawnLoot(roomAt(5,0.01,8),302,1);CHECK(id&&c.removeLoot(id)&&!c.removeLoot(id));}   // spawn then remove at tick time
+    };
+    e.onInventoryChange=[](actor::ActorExtensionContext& c,uint8_t slot,int32_t item,int32_t delta,actor::InventoryReason reason){
+        itemLog.push_back({c.tick(),slot,item,delta,uint8_t(reason)});
+    };
+    return e;
+}
+void act(Simulation& sim,uint8_t slot,actor::Action action,uint32_t argument=0){
+    actor::Input in;in.sequence=sim.tick()+1;in.viewTick=sim.tick();in.action=action;in.argument=argument;in.yaw=Real::fromRatio(1,2);
+    auto c=actor::command(slot,in);c.tick=sim.tick();sim.inject(c);
+}
+// The same inputs every run: Interact at 12 and 14 (both pickups), Buy / Attach / Heal aimed at 301 at 20..24, Drop 301 at 30.
+void itemInputs(Simulation& sim,bool noise=true){
+    const auto t=sim.tick();
+    if(t==12||t==14)act(sim,1,actor::Action::Interact);
+    else if(noise&&t==20)act(sim,1,actor::Action::Buy,301);
+    else if(noise&&t==21)act(sim,1,actor::Action::Attach,301);
+    else if(noise&&t==22)act(sim,1,actor::Action::Heal,301);
+    else if(t==30)act(sim,1,actor::Action::Drop,301);
+    else idle(sim,1);
+}
+void extensionProjectItems() {
+    actor::registerActorExtension(itemsExtension());
+    auto rules=roomRules();
+    rules.set("actor",Json::parse(R"({"tickRate":30,"mode":"deathmatch","worldLimit":128,"mechanics":{"enabled":true},
+        "items":[{"id":301,"name":"junk","maxStack":5},{"id":302,"name":"fuel","maxStack":1,"weight":3}]})"));
+    auto map=roomMap("",R"([{"team":1},{"team":2}])","[[0,0.01,8],[-30,0.01,-30]]");
+    map.set("testItems",Json::parse("{}"));
+    const auto bagOf=[](Simulation& s,int32_t type){int32_t n=0;for(auto i:character(s,1).bag)if(i.type==type)n+=i.count;return n;};
+    const auto lootCount=[](Simulation& s,int32_t type){int32_t n=0;for(auto l:lootOf(s))if(l.type==type)n+=l.count;return n;};
+    itemLog.clear();itemSpawns.clear();
+    auto sim=simulation(rules,map);
+    CHECK(lootCount(*sim,301)==2&&lootOf(*sim).size()==1);                // the setup-time loot
+    for(int i=0;i<9;++i){itemInputs(*sim);sim->step();}
+    CHECK(lootOf(*sim).size()==1);
+    for(int i=0;i<2;++i){itemInputs(*sim);sim->step();}                // tick 10 spawns during the 11th step
+    CHECK(itemSpawns.size()==6&&itemSpawns[0]&&itemSpawns[1]&&itemSpawns[1]>itemSpawns[0]&&!itemSpawns[2]&&!itemSpawns[3]&&!itemSpawns[4]&&!itemSpawns[5]);
+    CHECK(lootCount(*sim,301)==5&&lootCount(*sim,302)==1);
+    while(sim->tick()<18){itemInputs(*sim);sim->step();}
+    CHECK(bagOf(*sim,301)==3&&bagOf(*sim,302)==1&&lootCount(*sim,301)==2&&lootCount(*sim,302)==0);   // picked up: 301 x3 stacked, 302 x1
+    CHECK(itemLog.size()==2&&itemLog[0].slot==1&&itemLog[0].item==301&&itemLog[0].delta==3&&itemLog[0].reason==uint8_t(actor::InventoryReason::Pickup)&&
+          itemLog[1].item==302&&itemLog[1].delta==1&&itemLog[1].reason==uint8_t(actor::InventoryReason::Pickup)&&itemLog[0].tick<=itemLog[1].tick);
+    // Buy / Attach / Heal aimed at a project item change nothing (compared with a run that never sends them).
+    {   const auto keepLog=itemLog;auto quiet=simulation(rules,map);auto noisy=simulation(rules,map);
+        const auto actorHash=[](Simulation& x){Hasher h;actor::host(x).hashState(x,h);return h.value();};
+        while(quiet->tick()<40){itemInputs(*quiet,false);quiet->step();itemInputs(*noisy,true);noisy->step();}
+        // The checksum covers the command stream and the hit-rewind history keeps the last inputs for 12 ticks, so compare the
+        // actor state once those have aged out.
+        CHECK(actorHash(*quiet)==actorHash(*noisy)&&bagOf(*noisy,301)==0&&bagOf(*noisy,302)==1&&lootCount(*noisy,301)==5);
+        itemLog=keepLog;   // the ledger is global to the test: the twin runs wrote into it too
+    }
+    while(sim->tick()<40){itemInputs(*sim);sim->step();}
+    CHECK(bagOf(*sim,301)==0&&bagOf(*sim,302)==1&&lootCount(*sim,301)==5);                       // dropped: the stack of 3 is back as loot
+    CHECK(itemLog.size()==3&&itemLog[2].item==301&&itemLog[2].delta==-3&&itemLog[2].reason==uint8_t(actor::InventoryReason::Drop));
+    // Bad rules are refused at load: out-of-range id, duplicate id, items without mechanics, a map loot entry nobody declared.
+    auto refused=[&](const char* actorJson,Json m){bool threw=false;auto r=roomRules();r.set("actor",Json::parse(actorJson));try{(void)simulation(r,m);}catch(const JsonError&){threw=true;}return threw;};
+    const std::string mech=R"("tickRate":30,"mode":"deathmatch","worldLimit":128,"mechanics":{"enabled":true})";
+    CHECK(refused(("{"+mech+R"(,"items":[{"id":250,"name":"x"}]})").c_str(),map)&&refused(("{"+mech+R"(,"items":[{"id":400,"name":"x"}]})").c_str(),map));
+    CHECK(refused(("{"+mech+R"(,"items":[{"id":301,"name":"a"},{"id":301,"name":"b"}]})").c_str(),map));
+    CHECK(refused(("{"+mech+R"(,"items":[{"id":301,"name":"a","maxStack":21}]})").c_str(),map)&&refused(("{"+mech+R"(,"items":[{"id":301}]})").c_str(),map));
+    CHECK(refused(R"({"tickRate":30,"mode":"deathmatch","worldLimit":128,"items":[{"id":301,"name":"a"}]})",map));
+    auto badLoot=roomMap("",R"([{"team":1},{"team":2}])","[[0,0.01,8],[-30,0.01,-30]]",R"([{"pos":[3,0.01,8],"type":399,"count":1}])");
+    CHECK(refused(("{"+mech+R"(,"items":[{"id":301,"name":"a"}]})").c_str(),badLoot));
+    auto goodLoot=roomMap("",R"([{"team":1},{"team":2}])","[[0,0.01,8],[-30,0.01,-30]]",R"([{"pos":[3,0.01,8],"type":301,"count":2}])");
+    {auto s=simulation(rules,goodLoot);CHECK(lootCount(*s,301)==2);}                              // map data may place project items too
+    // Save at tick 5 -> load -> run to 100 equals the straight run; so does a rollback.
+    auto straight=simulation(rules,map);Hasher straightHash;
+    SimSnapshot snap;auto saved=std::string();
+    itemLog.clear();
+    for(int i=0;i<100;++i){if(i==5){saved=straight->serialize();straight->saveState(snap);}itemInputs(*straight);straight->step();straightHash.u64(straight->checksum());}
+    const auto straightLog=itemLog;CHECK(!saved.empty()&&straightLog.size()==3);
+    auto loaded=simulation(rules,map);CHECK(loaded->deserialize(saved)&&loaded->tick()==5);
+    itemLog.clear();Hasher loadedHash;
+    for(int i=5;i<100;++i){itemInputs(*loaded);loaded->step();}
+    CHECK(loaded->checksum()==straight->checksum()&&itemLog==straightLog);
+    straight->loadState(snap);CHECK(straight->tick()==5);
+    for(int i=5;i<100;++i){itemInputs(*straight);straight->step();}
+    CHECK(straight->checksum()==loaded->checksum());
+    CHECK(bagOf(*loaded,302)==1&&lootCount(*loaded,301)==5);
+    // Death (deathmatch respawn) replaces the bag: the ledger says so.
+    {auto d=simulation(rules,map);itemLog.clear();
+     while(d->tick()<18){itemInputs(*d);d->step();}
+     CHECK(bagOf(*d,302)==1);itemLog.clear();
+     {auto c=character(*d,1);c.health=0;}
+     for(int i=0;i<200&&bagOf(*d,302)==1;++i){idle(*d,1);d->step();}
+     CHECK(bagOf(*d,302)==0&&bagOf(*d,301)==0);
+     int32_t lost=0;for(const auto& l:itemLog)if(l.reason==uint8_t(actor::InventoryReason::Death)&&l.slot==1)lost+=l.delta;CHECK(lost==-4);}
+    std::puts("actor extension project items passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -367,5 +472,6 @@ void actorExtensions() {
     extensionReplication();
     extensionCommands();
     extensionTickNav();
+    extensionProjectItems();
     std::puts("actor extension hooks passed");
 }
