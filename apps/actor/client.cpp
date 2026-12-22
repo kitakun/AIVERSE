@@ -1,5 +1,6 @@
 #include "engine/platform/TemplatesDir.h"
 #include <aiverselib/net/Admission.h>
+#include <unordered_set>
 #include "engine/game/GameCore.h"
 #include "engine/net/authority/Session.h"
 #include "engine/actor/Project.h"
@@ -87,6 +88,8 @@ struct App {
 #endif
     struct RotatedBox{Vec3 center{},half{};Real yaw{};};
     std::vector<RotatedBox> rotatedBoxes;   // map colliders with "yaw": drawn as oriented boxes (collision holds their triangles)
+    bool mapHasRotatedBoxes=false;          // the map has rotated colliders (their triangle ids are never drawn as plain boxes)
+    std::unordered_set<uint32_t> hiddenColliders;   // map colliders with "hidden": true: collision only, not drawn (hook 12)
     world::SpatialWorld geometry;world::ChunkScene chunks;std::unique_ptr<world::WorldScene> streamedScene;std::string projectRoot;
     terraweave::HorizonFrameTimingBridge horizonFrameTiming; // optional, native stream QoS
     platform::ContentReader contentReader;
@@ -592,8 +595,15 @@ struct App {
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/assets/lang"});
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
-        rotatedBoxes.clear();
-        for(const auto& b:map["colliders"].items())if(b.has("yaw"))rotatedBoxes.push_back({world::worldVector(b["center"],100000_fx),world::worldVector(b["half"],100000_fx),b["yaw"].fx()});
+        rotatedBoxes.clear();hiddenColliders.clear();mapHasRotatedBoxes=false;
+        // "hidden": true (hook 12): collision only, never drawn by the game view (art comes from models; the editor still shows it).
+        for(const auto& b:map["colliders"].items()) {
+            const bool hidden=b.getBool("hidden",false);
+            if(b.has("yaw")) {
+                mapHasRotatedBoxes=true;
+                if(!hidden)rotatedBoxes.push_back({world::worldVector(b["center"],100000_fx),world::worldVector(b["half"],100000_fx),b["yaw"].fx()});
+            } else if(hidden)hiddenColliders.insert(uint32_t(b.getInt("id",0)));
+        }
         if(map["world"].getBool("async"))streamedScene=std::make_unique<world::WorldScene>(map["world"],contentReader);
         else chunks.configure(map["world"]);
         audio::AudioConfig ac;
@@ -1478,7 +1488,8 @@ struct App {
         }
         for(auto id:geometry.query({actor.pos-extent,actor.pos+extent})) {
             if(chunks.enabled()&&id!=1&&id<actor::kBuildingColliderBase)continue;   // generated buildings are not in the chunk files
-            if(id>=actor::kRotatedColliderBase&&id<actor::kExtensionColliderBase&&!rotatedBoxes.empty())continue;      // triangles of rotated boxes: drawn above (extension boxes are plain boxes: drawn here)
+            if(id>=actor::kRotatedColliderBase&&id<actor::kExtensionColliderBase&&mapHasRotatedBoxes)continue;
+            if(hiddenColliders.contains(id))continue;   // "hidden": true map colliders (hook 12)      // triangles of rotated boxes: drawn above (extension boxes are plain boxes: drawn here)
             const auto& b=geometry.colliders().at(id).bounds;
             // Draw relative to the observer before converting coordinates to floating point.
             auto base=Vec3{(b.min.x+b.max.x)/2,b.min.y,(b.min.z+b.max.z)/2};
