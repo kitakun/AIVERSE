@@ -310,6 +310,8 @@ private:
     void setupBots(Simulation&,const Json&);
     bool rebuildBotNavigation(std::string* error=nullptr);
     bool thinkBot(Simulation&,CharacterRef);
+    bool botSees(const Simulation&,uint8_t slot,uint8_t other) const;     // hook 5 queries (ActorBots.cpp)
+    bool botPathBlocked(const Simulation&,uint8_t slot) const;
     template<class T> std::vector<Entity> orderedById(const Simulation&) const;
     std::shared_ptr<BotHost> botHost_;
     // The vehicle system (engine/vehicles): fps.vehicleTypes as shared vehicle types (metres, seat lists), and the

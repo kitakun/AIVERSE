@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <memory>
+#include <optional>
 #include <vector>
 namespace aiverse::actor {
 class ActorHost;
@@ -66,6 +67,12 @@ public:
     // (1 on success) and removeLoot cannot name it. The host's extension system already declares write access to Loot.
     uint32_t spawnLoot(Vec3 pos,int32_t itemId,int32_t count=1);
     bool removeLoot(uint32_t id);   // tick only; false for an unknown id (loot someone picked up is gone)
+    // Hook 5: what the engine's bot perception knows (tick phase, inside `botGoal`; false in setup, without `bots`, or for a bad slot).
+    // botSees: `slot` is alive, `other` is alive, within the bot's sightRange and nothing solid is between eye and centre (collision,
+    // including extension boxes); no field-of-view cone and no team test. botPathBlocked: the bot's last navigation request found no path
+    // (BotMemory decision Blocked, so the answer is saved and rolled back with the bot).
+    bool botSees(uint8_t slot,uint8_t other) const;
+    bool botPathBlocked(uint8_t slot) const;
 private:
     friend class ActorHost;
     ActorExtensionContext(ActorHost& host,Simulation& s,const Json& r,const Json& m,bool setup):sim(s),rules(r),map(m),host_(host),setup_(setup) {}
@@ -99,6 +106,21 @@ bool applyExtensionBoxes(world::SpatialWorld& collision,const std::map<uint32_t,
 struct ActorExtensionNet { std::string table;std::map<uint32_t,std::string> records; };
 // Hook 7: why a project item entered or left an inventory. Consumed is reserved: the engine never consumes project items.
 enum class InventoryReason:uint8_t { Pickup=1,Drop=2,Consumed=3,Death=4 };
+// Hook 5: what a project's behaviour tree wants one bot to do this tick. Transient: built by `botGoal` each tick, never stored.
+// The engine's combatant library keeps the HOW: navmesh path following (re-planned every tick toward the live `moveTo`), aiming at
+// its turn rate and error, reload timing, door / stair handling. While a goal is active the engine's own choices (loot, patrol,
+// chasing a remembered target, retreat, strafing, the last-standing zone) are off: the tree decides those.
+struct BotGoal {
+    bool active=false;                 // false: the engine's own decision logic runs unchanged this tick
+    std::optional<Vec3> moveTo;        // nav target (nullopt: hold position)
+    std::optional<Vec3> lookAt;        // point to look at (nullopt: at targetSlot when it is in sight, else along the path)
+    std::optional<uint8_t> targetSlot; // character to engage: needs line of sight (ctx.botSees); nullopt: nobody
+    bool fire=false;                   // fire at targetSlot once reaction time passed and the aim is aligned and the weapon is ready
+    bool sprint=false,crouch=false;
+    std::optional<uint16_t> command;   // hook 4 command delivered this tick (before extension ticks), as if the bot had sent Action::Extension
+    std::optional<uint16_t> commandArg;
+    bool interact=false;               // press Interact (pick up loot, use)
+};
 // One project feature, as a registration record (like game::HostSystemsKind): plain data and callbacks over the World, no class
 // hierarchy (tools/ecs/check_ecs.py forbids `virtual` in simulation code). The record is stateless; extension state is World data.
 // Every callback except `name` is optional.
@@ -127,6 +149,12 @@ struct ActorExtension {
     // respawns / a bomb round resets). The queue is a transient of the tick, not state: a rollback re-simulation re-delivers it.
     // To read the carried totals instead, query CharacterInventory::bag of CharacterIndex::bySlot[slot-1] through ctx.sim.
     std::function<void(ActorExtensionContext&,uint8_t slot,int32_t itemId,int32_t delta,InventoryReason reason)> onInventoryChange;
+    // Hook 5: bot goals. Called once per living library-bot slot per authoritative tick, in slot order, inside the actor system just before
+    // the bot adapter builds that slot's Input (so before the tick's extension `tick`; a command in the goal is delivered with this tick's
+    // commands). Extensions run in name order; the first that returns true with out.active wins. Treat `ctx.sim` as READ-ONLY (World
+    // writes are not declared for this stage): read the extension's World state, ctx.rng() is allowed, change behaviour-tree state in `tick`.
+    // Not called for race bots or humans. When it returns false / inactive, bytes and behaviour are those of the unextended host.
+    std::function<bool(ActorExtensionContext&,uint8_t slot,BotGoal& out)> botGoal;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.

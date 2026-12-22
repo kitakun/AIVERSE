@@ -46,12 +46,36 @@ void ActorHost::setupBots(Simulation& sim,const Json&) {
     for(const Entity e:sim.world().resourceConst<CharacterIndex>()->bySlot)
         sim.world().add<BotMemory>(e,BotMemory{lib::bots::saveFps({})});
 }
+bool ActorHost::botSees(const Simulation& sim,uint8_t slot,uint8_t other) const {
+    const size_t n=characterCount(sim);
+    if(!botHost_||!slot||!other||slot>n||other>n)return false;
+    return lib::bots::lineOfSight(character(sim,slot),character(sim,other),*this,botHost_->config);
+}
+bool ActorHost::botPathBlocked(const Simulation& sim,uint8_t slot) const {
+    if(!botHost_||!slot||slot>characterCount(sim))return false;
+    lib::bots::ActorState bot;const auto* memory=sim.world().tryGetConst<BotMemory>(character(sim,slot).entity);
+    return memory&&lib::bots::loadFps(memory->bytes,bot)&&bot.initialized&&bot.decision==lib::bots::ActorDecision::Blocked;
+}
 namespace {
 bool insideXZ(const world::Bounds& b,Vec3 p){return p.x>=b.min.x&&p.x<=b.max.x&&p.z>=b.min.z&&p.z<=b.max.z&&p.y>=b.min.y&&p.y<=b.max.y;}
 }
 bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
     if(!botHost_)return false;
     auto& s=state(sim);World& w=sim.world();auto now=sim.tick();const auto& host=*botHost_;
+    // Hook 5: the project's goal for this bot, before anything else this tick (also before level-of-detail decimation, which a goal bypasses).
+    std::optional<BotGoal> driven;
+    for(auto& e:extensions_)if(e.botGoal){
+        ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);BotGoal out;
+        if(e.botGoal(ctx,a.slot,out)&&out.active){driven=out;break;}
+    }
+    // What a goal asks besides moving and shooting: Interact, sprint / crouch (a hook 4 command is queued right away, in slot order).
+    auto driveExtras=[&](Input& in){
+        if(!driven)return;
+        if(driven->interact)in.action=Action::Interact;
+        if(driven->sprint)in.buttons|=Sprint;
+        if(driven->crouch)in.buttons|=Crouch;
+    };
+    if(driven&&driven->command)pendingCommands_.push_back({a.slot,*driven->command,driven->commandArg.value_or(uint16_t(0))});
     lib::bots::ActorState bot;if(const auto* memory=w.tryGet<BotMemory>(a.entity);!memory||!lib::bots::loadFps(memory->bytes,bot))bot={};
     // Only safe, noninteractive decision work can be decimated. The ordinary
     // tick still runs every motor, collision, health and weapon system. Do
@@ -60,7 +84,7 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
     const auto& lod=config_.simulationLod;
     auto* diagnostics=lod.enabled?w.resource<world::SimulationLodDiagnostics>():nullptr;
     world::SimulationLodTier tier=world::SimulationLodTier::Hot;
-    if(lod.enabled&&bot.initialized&&bot.life==a.life&&bot.slot==a.slot&&bot.lastTick<now&&
+    if(!driven&&lod.enabled&&bot.initialized&&bot.life==a.life&&bot.slot==a.slot&&bot.lastTick<now&&
        (bot.decision==lib::bots::ActorDecision::Idle||bot.decision==lib::bots::ActorDecision::Patrol)&&
        !bot.target&&!a.vehicle&&!a.downed&&!a.frozen&&!a.fireHeld&&!a.blockHeld&&!a.lockTarget&&
        a.health==100&&a.blindUntil<=now&&a.reloadUntil<=now&&a.switchUntil<=now&&a.staggerUntil<=now&&
@@ -119,10 +143,11 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
         }
         ++diagnostics->executed;
     }
-    // Objective: wanted loot within 25 m (closest), else a point inside the next circle (spread by slot).
+    // Objective: wanted loot within 25 m (closest), else a point inside the next circle (spread by slot). A project goal replaces it.
     std::optional<Vec3> objective;std::optional<Loot> want;Real best=625_fx;
     const auto* loadout=gear(sim,a.slot);
-    for(const auto& l:loot(sim)){
+    if(driven)objective=driven->moveTo;
+    else for(const auto& l:loot(sim)){
         auto d=(l.pos-a.pos).lengthSq();if(d>best)continue;bool useful=false;
         if(isProjectItem(l.type)){}   // inert carried items: no bot goal
         else if(l.type>=200){if(loadout){lib::systems::GearPiece piece{l.type-200,l.ammo};auto it=config_.gear.find(piece.def);
@@ -131,7 +156,8 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
         else useful=l.type==1||l.type==9||(l.type==2&&a.armor<50);
         if(useful){best=d;want=l;}
     }
-    if(want)objective=want->pos;
+    if(driven){}
+    else if(want)objective=want->pos;
     else if(s.lastStanding.enabled){auto t=lib::mechanics::safeZoneTarget(config_.lastStanding->zone,s.lastStanding.zone);
         auto turn=Real::fromRatio(int64_t(a.slot)*37%100,100);auto r=t.radius*Real::fromRatio(int64_t(a.slot)%5+1,8);
         objective=Vec3{t.center.x+fxSinTurns(turn)*r,a.pos.y,t.center.y+fxCosTurns(turn)*r};}
@@ -157,7 +183,7 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
         if(t<=Real::fromRatio(1,20)||t>=Real::fromRatio(19,20))continue;   // at an end: back on the floor's navmesh
         auto off=bottom+lane*t-a.pos;off.y={};if(off.length()>Real::fromRatio(6,10))continue;
         auto d=(objective->y>=a.pos.y?top:bottom)-a.pos;auto yaw=fxAtan2Turns(d.x,d.z);if(yaw<Real{})yaw+=1_fx;
-        Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;a.input=step;a.lastInputTick=now;return true;
+        Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;driveExtras(step);a.input=step;a.lastInputTick=now;return true;
     }
     if(objective&&region&&insideXZ(region->bounds,*objective)&&fxAbs(objective->y-a.pos.y)>Real::fromRatio(1,2)){
         bool up=objective->y>a.pos.y;
@@ -172,7 +198,7 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
             auto toFrom=(from-a.pos).xz().length();
             if(onFlight||toFrom<Real::fromRatio(3,10)||(hall-a.pos).xz().length()<Real::fromRatio(5,10)||toFrom<(hall-from).xz().length()){
                 auto target=onFlight||toFrom<Real::fromRatio(3,10)?to:from;auto d=target-a.pos;auto yaw=fxAtan2Turns(d.x,d.z);if(yaw<Real{})yaw+=1_fx;
-                Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;a.input=step;a.lastInputTick=now;return true;
+                Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;driveExtras(step);a.input=step;a.lastInputTick=now;return true;
             }
             objective=hall;break;
         }
@@ -188,14 +214,15 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
             if(along< -Real::fromRatio(1,2)||along>Real::fromRatio(12,10)||fxAbs(side)>Real::fromRatio(8,10))continue;
             auto d=hall-a.pos;d.y={};if(d.length()<Real::fromRatio(3,10))continue;
             auto yaw=fxAtan2Turns(d.x,d.z);if(yaw<Real{})yaw+=1_fx;
-            Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;a.input=step;a.lastInputTick=now;return true;
+            Input step;step.yaw=yaw;step.forward=1000;step.viewTick=now;driveExtras(step);a.input=step;a.lastInputTick=now;return true;
         }
     }
-    auto command=lib::bots::combatantCommand(sim,*this,a.slot,host.config,{},bot,objective,mesh);
+    auto command=lib::bots::combatantCommand(sim,*this,a.slot,host.config,{},bot,objective,mesh,driven?&*driven:nullptr);
     if(!command)return true;   // keep the previous input this tick
     Input input;if(!decodeInput(*command,input))return true;
     // Pick up when the wanted item is in reach; heal when hurt and nobody is in sight.
-    if(want&&(want->pos-a.pos).length()<=config_.systems.interactRange-Real::fromRatio(1,2)&&!(input.buttons&Fire))input.action=Action::Interact;
+    if(driven)driveExtras(input);
+    else if(want&&(want->pos-a.pos).length()<=config_.systems.interactRange-Real::fromRatio(1,2)&&!(input.buttons&Fire))input.action=Action::Interact;
     else if(config_.systems.enabled&&a.health<60&&bot.decision!=lib::bots::ActorDecision::Engage&&a.activeAction==Action::None)
         for(auto item:a.bag)if(item.type==1){input.action=Action::Heal;input.forward=input.right=0;break;}
     input.sequence=0;a.input=input;a.lastInputTick=now;

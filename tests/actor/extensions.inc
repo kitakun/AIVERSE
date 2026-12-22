@@ -392,6 +392,105 @@ void extensionProjectItems() {
      int32_t lost=0;for(const auto& l:itemLog)if(l.reason==uint8_t(actor::InventoryReason::Death)&&l.slot==1)lost+=l.delta;CHECK(lost==-4);}
     std::puts("actor extension project items passed");
 }
+// Hook 5: bot goals. Map block testGoal.mode: 0 never returns a goal, 7 returns true with active=false (both: the stock bot), 1 patrol over three
+// waypoints (the extension's tick advances at 1.5 m), 2 engage slot 1 and fire, 3 look at slot 1 and never fire, 4 hold (and a wall at wallAt),
+// 5 go to a point outside the sealed test room and send command 2 / arg 7 at tick 20, 6 walk to the loot and press Interact.
+// The behaviour state is one World resource (waypoint index), changed in `tick`; botGoal only reads it.
+struct GoalState { uint32_t wp=0;bool sees=false,blocked=false,wallBuilt=false; };
+Vec3 goalWaypoint(uint32_t i){static const Vec3 w[3]={roomAt(-5,0.01,-20),roomAt(-5,0.01,-5),roomAt(-20,0.01,-5)};return w[i%3];}
+actor::ActorExtension goalExtension() {
+    actor::ActorExtension e;e.name="test.goal";
+    e.wants=[](const Json&,const Json& map){return map["testGoal"].isObject();};
+    e.access=[]{SystemAccess a;a.writeResource<GoalState>();return a;};
+    e.setup=[](actor::ActorSetupContext& c){
+        c.sim.world().setResource<GoalState>();
+        if(!c.map["testRoom"].isObject())c.config().bots=Json::parse("{}");
+        CHECK(!c.botSees(2,1)&&!c.botPathBlocked(2));                                   // queries are tick-time
+    };
+    e.botGoal=[](actor::ActorExtensionContext& c,uint8_t slot,actor::BotGoal& out){
+        const auto mode=c.map["testGoal"].getInt("mode");const auto* s=std::as_const(c.sim).world().resourceConst<GoalState>();
+        if(slot!=2||mode==0)return false;
+        const Simulation& rs=c.sim;const auto player=actor::host(c.sim).character(rs,1).pos;
+        out.active=mode!=7;
+        if(mode==1)out.moveTo=goalWaypoint(s->wp);
+        else if(mode==2){out.targetSlot=1;out.fire=true;}
+        else if(mode==3){out.targetSlot=1;out.lookAt=player+Vec3{{},1_fx,{}};}
+        else if(mode==5){out.moveTo=roomAt(0,0.01,12);if(c.tick()==20){out.command=2;out.commandArg=7;}}
+        else if(mode==6){for(const auto& l:actor::host(c.sim).loot(rs)){out.moveTo=l.pos;break;}out.interact=true;}
+        (void)c.rng();
+        return true;
+    };
+    e.tick=[](actor::ActorTickContext& c){
+        auto* s=c.sim.world().resource<GoalState>();const auto mode=c.map["testGoal"].getInt("mode");
+        const Simulation& rs=c.sim;const auto bot=actor::host(c.sim).character(rs,2).pos;
+        if(mode==1&&(bot-goalWaypoint(s->wp)).xz().length()<=Real::fromRatio(3,2))s->wp=(s->wp+1)%3;
+        s->sees=c.botSees(2,1);s->blocked=c.botPathBlocked(2);
+        CHECK(!c.botSees(2,2)&&!c.botSees(0,1)&&!c.botSees(2,9)&&!c.botPathBlocked(0));
+        if(mode==4&&!s->wallBuilt&&c.tick()>=uint32_t(c.map["testGoal"].getInt("wallAt",1000000))){CHECK(c.addBox({roomAt(-1,0,-6),roomAt(1,3,6)}));s->wallBuilt=true;}
+    };
+    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<GoalState>();h.u32(s->wp);h.u32(s->sees);h.u32(s->blocked);h.u32(s->wallBuilt);};
+    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<GoalState>();a(s.wp,s.sees,s.blocked,s.wallBuilt);};
+    e.load=[](Simulation& sim,Archive& a){GoalState s;a(s.wp,s.sees,s.blocked,s.wallBuilt);if(!a.ok())return false;sim.world().setResource<GoalState>(s);return true;};
+    return e;
+}
+void extensionBotGoals() {
+    actor::registerActorExtension(testRoomExtension());actor::registerActorExtension(goalExtension());
+    auto rules=roomRules();
+    auto plainRules=Json::parse(R"({"actor":{"tickRate":30,"mode":"deathmatch","worldLimit":128,"mechanics":{"enabled":true},"bots":{}}})");
+    auto mapOf=[](const std::string& goal,const std::string& spawns,const std::string& loot="[]",const std::string& room=""){
+        return Json::parse(R"({"players":[{"team":1},{"team":2,"bot":true}],"spawns":)"+spawns+R"(,"loot":)"+loot+R"(,"colliders":[{"id":1,"min":[-128,-2,-128],"max":[128,0,128]}])"+
+            (goal.empty()?"":R"(,"testGoal":)"+goal)+(room.empty()?"":R"(,"testRoom":)"+room)+"}");
+    };
+    auto runTo=[](Simulation& s,uint32_t tick){while(s.tick()<tick)s.step();};
+    auto botBytes=[](Simulation& s){return s.world().tryGet<actor::BotMemory>(character(s,2).entity)->bytes;};
+    const std::string face="[[10,0.01,0],[-10,0.01,0]]";   // player east, bot west (it starts looking the other way)
+    // 1. No goal: the bot is the stock bot, step for step (position, yaw, shots, bot memory), for "no goal" and "goal inactive".
+    const std::string ahead="[[-10,0.01,15],[-10,0.01,0]]";   // player in front of the bot: the stock bot sees and shoots it
+    auto stock=simulation(plainRules,mapOf("",ahead));runTo(*stock,150);
+    CHECK(character(*stock,2).shots>0);
+    for(int mode:{0,7}){
+        auto x=simulation(rules,mapOf("{\"mode\":"+std::to_string(mode)+"}",ahead));runTo(*x,150);
+        CHECK(character(*x,2).pos==character(*stock,2).pos&&character(*x,2).yaw==character(*stock,2).yaw&&character(*x,2).shots==character(*stock,2).shots&&botBytes(*x)==botBytes(*stock));
+    }
+    // 2. Patrol over three waypoints: visited in order, within 1.5 m, and again around the loop.
+    const std::string patrolMap="[[60,0.01,60],[-20,0.01,-20]]";
+    auto patrol=simulation(rules,mapOf(R"({"mode":1})",patrolMap));
+    uint32_t next=0,visits=0;uint32_t visitTick[6]{};
+    for(int i=0;i<900&&visits<6;++i){
+        patrol->step();
+        if((character(*patrol,2).pos-goalWaypoint(next)).xz().length()<=Real::fromRatio(3,2)){visitTick[visits++]=patrol->tick();next=(next+1)%3;}
+    }
+    CHECK(visits==6&&visitTick[0]<visitTick[1]&&visitTick[1]<visitTick[2]&&visitTick[2]<visitTick[3]);
+    CHECK(patrol->world().resourceConst<GoalState>()->wp<3);
+    std::printf("actor extension bot goals: waypoints visited at ticks %u %u %u, then %u %u %u\n",visitTick[0],visitTick[1],visitTick[2],visitTick[3],visitTick[4],visitTick[5]);
+    // 3. Engage with fire: shoots. Look without fire: looks at the player (yaw east = 0.25 turn, pitch level) and never shoots.
+    auto fire=simulation(rules,mapOf(R"({"mode":2})",face));runTo(*fire,150);CHECK(character(*fire,2).shots>0);
+    auto look=simulation(rules,mapOf(R"({"mode":3})",face));runTo(*look,150);
+    CHECK(character(*look,2).shots==0&&fxAbs(lib::bots::turnDelta(character(*look,2).yaw,Real::fromRatio(1,4)))<Real::fromRatio(1,100));
+    CHECK((character(*look,2).pos-roomAt(-10,0.01,0)).length()<Real::fromRatio(1,2));   // hold position
+    std::printf("actor extension bot goals: fire shots %u, look-only shots %u yaw %f\n",character(*fire,2).shots,character(*look,2).shots,character(*look,2).yaw.toDouble());
+    // 4. botSees: true in the open, false once a wall box stands between them (the bot sees through the engine's own collision).
+    auto see=simulation(rules,mapOf(R"({"mode":4,"wallAt":60})",face));
+    runTo(*see,30);CHECK(see->world().resourceConst<GoalState>()->sees);
+    runTo(*see,61);CHECK(see->world().resourceConst<GoalState>()->wallBuilt);
+    see->step();CHECK(!see->world().resourceConst<GoalState>()->sees);
+    // 5. botPathBlocked and a command in a goal: the bot in the sealed test room (door opens at 90) wants a point outside.
+    commandLog.clear();
+    auto room=simulation(rules,mapOf(R"({"mode":5})","[[-40,0.01,-40],[0,0.01,0]]","[]",R"({"openAt":90,"bots":{}})"));
+    runTo(*room,60);CHECK(room->world().resourceConst<GoalState>()->blocked&&insideRoom(character(*room,2).pos));
+    runTo(*room,200);CHECK(!room->world().resourceConst<GoalState>()->blocked);
+    runTo(*room,500);CHECK(character(*room,2).pos.z>Real::fromRatio(45,10));
+    CHECK(commandLog.size()==1&&commandLog[0][0]==2&&commandLog[0][1]==2&&commandLog[0][2]==7&&room->world().resourceConst<TestRoomState>()->counter==7);
+    // 6. Interact: it walks to the medkit and picks it up.
+    auto loot=simulation(rules,mapOf(R"({"mode":6})","[[60,0.01,60],[-20,0.01,-20]]",R"([{"pos":[-20,0.01,-8],"type":1,"count":1}])"));
+    CHECK(lootOf(*loot).size()==1);runTo(*loot,300);CHECK(lootOf(*loot).empty());
+    // 7. Save at 50, load, run to 300: the straight run (patrol, so the waypoint index is state).
+    auto straight=simulation(rules,mapOf(R"({"mode":1})",patrolMap));std::string saved;
+    for(uint32_t i=0;i<300;++i){if(i==50)saved=straight->serialize();straight->step();}
+    auto loaded=simulation(rules,mapOf(R"({"mode":1})",patrolMap));CHECK(loaded->deserialize(saved)&&loaded->tick()==50);runTo(*loaded,300);
+    CHECK(loaded->checksum()==straight->checksum()&&character(*loaded,2).pos==character(*straight,2).pos&&botBytes(*loaded)==botBytes(*straight));
+    std::puts("actor extension bot goals passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -473,5 +572,6 @@ void actorExtensions() {
     extensionCommands();
     extensionTickNav();
     extensionProjectItems();
+    extensionBotGoals();
     std::puts("actor extension hooks passed");
 }

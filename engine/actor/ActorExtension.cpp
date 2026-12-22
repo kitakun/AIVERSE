@@ -37,6 +37,8 @@ uint32_t ActorExtensionContext::declareNavRegion(world::Bounds bounds,Vec3 door)
 bool ActorExtensionContext::removeNavRegion(uint32_t id) { return !setup_&&host_.removeExtensionRegion(sim,id); }
 uint32_t ActorExtensionContext::spawnLoot(Vec3 pos,int32_t itemId,int32_t count) { return host_.spawnExtensionLoot(sim,pos,itemId,count,setup_); }
 bool ActorExtensionContext::removeLoot(uint32_t id) { return !setup_&&host_.removeExtensionLoot(sim,id); }
+bool ActorExtensionContext::botSees(uint8_t slot,uint8_t other) const { return !setup_&&host_.botSees(sim,slot,other); }
+bool ActorExtensionContext::botPathBlocked(uint8_t slot) const { return !setup_&&host_.botPathBlocked(sim,slot); }
 // ---------------------------------------------------------------- host
 uint32_t ActorHost::addExtensionBox(Simulation& sim,world::Bounds b) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
