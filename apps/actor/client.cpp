@@ -114,7 +114,7 @@ struct App {
         std::vector<HudSlot> slots;
         std::vector<Rml::String> lines;   // ActorClientExtension::hud lines (e.g. the lobby portal countdown)
     };
-    ui::UiLayer gameUi;lua_State* gameUiLua=nullptr;bool projectHud=false,debugHud=false;
+    ui::UiLayer gameUi;lua_State* gameUiLua=nullptr;bool projectHud=false,debugHud=false,hudLuaFailed=false;
     HudModel hud;Rml::DataModelHandle hudHandle;
     fx::SpectraFxSceneHost fxScene;
     // Shared data-driven entity effects: rule per selector set, and the last
@@ -1777,6 +1777,25 @@ struct App {
                 hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),(actor.owned&(1u<<i))!=0,armed&&i==actor.weaponIndex};
             hud.lines.assign(extensionLines.begin(),extensionLines.end());
             hudHandle.DirtyAllVariables();
+            // Lua UI logic (sprite animations, eases): the HUD may define on_hud_update(dt, state); state mirrors the data
+            // model with `current` = 0-based slot in hand (-1: fists). The document is rmlui.contexts[1].documents[<body id>].
+            if(gameUiLua&&!hudLuaFailed){
+                lua_getglobal(gameUiLua,"on_hud_update");
+                if(lua_isfunction(gameUiLua,-1)){
+                    Json state=Json::object(),slots=Json::array();
+                    for(const auto& s:hud.slots){Json slot=Json::object();slot.set("key",Json::number(int64_t(s.key)));slot.set("name",Json::string(s.name));slot.set("owned",Json::fromBool(s.owned));slots.push(std::move(slot));}
+                    state.set("health",Json::number(int64_t(hud.health)));state.set("maxHealth",Json::number(int64_t(hud.maxHealth)));
+                    state.set("armed",Json::fromBool(hud.armed));state.set("dead",Json::fromBool(hud.dead));
+                    state.set("current",Json::number(int64_t(hud.armed?int(actor.weaponIndex):-1)));
+                    state.set("selected",Json::number(int64_t(actor.weaponIndex)));   // the chosen slot even when it is empty (fists)
+                    state.set("slots",std::move(slots));
+                    lua_pushnumber(gameUiLua,lua_Number(dt));ui::luaPushJson(gameUiLua,state);
+                    if(lua_pcall(gameUiLua,2,0,0)!=LUA_OK){
+                        std::fprintf(stderr,"actor client: ui/hud.rml on_hud_update: %s (HUD Lua disabled)\n",lua_tostring(gameUiLua,-1));
+                        lua_pop(gameUiLua,1);hudLuaFailed=true;
+                    }
+                } else lua_pop(gameUiLua,1);
+            }
         }
         if(!projectHud||debugHud){   // ImGui status window: the HUD of projects without ui/hud.rml, else a debug view
         ImGui::SetNextWindowPos({16,16});ImGui::SetNextWindowBgAlpha(0.65f);

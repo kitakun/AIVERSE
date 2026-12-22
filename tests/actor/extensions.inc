@@ -503,12 +503,15 @@ void startWeaponsLoadout() {
         actor::Input in;in.sequence=sim->tick()+1;in.viewTick=sim->tick();in.buttons=buttons;in.action=action;
         auto c=actor::command(1,in);c.tick=sim->tick();sim->inject(c);sim->step();
     };
-    // Empty loadout: no firing, no selection, no reload; a weapon pickup arms the character.
+    // Empty loadout: no firing, no reload; any slot can be selected (an empty one means fists); a pickup arms the character.
     auto sim=simulation(rulesWith("[]"),map);
     CHECK(character(*sim,1).owned==0&&character(*sim,2).owned==0&&character(*sim,1).weaponIndex==0);
     for(int i=0;i<10;++i)drive(sim,actor::Fire);
     CHECK(character(*sim,1).shots==0);
-    drive(sim,uint32_t(2u<<5));CHECK(character(*sim,1).weaponIndex==0&&character(*sim,1).owned==0);
+    drive(sim,uint32_t(2u<<5));CHECK(character(*sim,1).weaponIndex==1&&character(*sim,1).owned==0);
+    for(int i=0;i<5;++i)drive(sim,actor::Fire);
+    CHECK(character(*sim,1).shots==0);
+    drive(sim,uint32_t(1u<<5));CHECK(character(*sim,1).weaponIndex==0&&character(*sim,1).owned==0);
     character(*sim,1).ammo=5;
     for(int i=0;i<6;++i)drive(sim,actor::Reload);
     CHECK(character(*sim,1).ammo==5&&character(*sim,1).reloadUntil==0);
@@ -523,9 +526,10 @@ void startWeaponsLoadout() {
     // Only the rifle (index 1): exactly that bit, and it is the weapon in hand.
     auto rifle=simulation(rulesWith("[1]"),map);
     CHECK(character(*rifle,1).owned==2&&character(*rifle,2).owned==2&&character(*rifle,1).weaponIndex==1&&character(*rifle,1).ammo==10);
-    // Absent: the old loadout (every weapon, the first in hand).
+    // Absent: the old loadout (every weapon, the first in hand), and only owned weapons can be selected.
     auto all=simulation(rulesWith(""),map);
     CHECK(character(*all,1).owned==3&&character(*all,1).weaponIndex==0&&character(*all,1).ammo==30);
+    character(*all,1).owned=1;drive(all,uint32_t(2u<<5));CHECK(character(*all,1).weaponIndex==0);
     // Invalid lists are refused.
     for(const char* bad:{"[2]","[-1]","[0,0]","[0,1,0,1,0]","\"x\"","[\"a\"]"}) {
         bool threw=false;try{simulation(rulesWith(bad),map);}catch(const JsonError&){threw=true;}

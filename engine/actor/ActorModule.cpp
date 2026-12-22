@@ -638,10 +638,14 @@ void ActorHost::tick(Simulation& sim) {
         // Jump is an edge, movement/fire are held; loss of input eventually releases them.
         a.input.buttons&=~uint32_t(Jump);
         auto selection=(input.buttons&WeaponMask)>>5;
-        if(selection&&selection<=config_.weapons.size()&&selection-1!=a.weaponIndex&&(a.owned&(1u<<(selection-1)))) {
+        // With a start loadout (hook 10) every slot can be selected, owned or not: an empty slot in hand means fists
+        // (firing and reloading need the weapon). Without one, only owned weapons, as in v5.0.0.
+        const bool anySlot=config_.startWeapons>=0;
+        if(selection&&selection<=config_.weapons.size()&&selection-1!=a.weaponIndex&&(anySlot||(a.owned&(1u<<(selection-1))))) {
             a.storedAmmo[a.weaponIndex]=a.ammo;a.storedReserve[a.weaponIndex]=a.reserve;
             a.weaponIndex=uint8_t(selection-1);a.ammo=a.storedAmmo[a.weaponIndex];a.reserve=a.storedReserve[a.weaponIndex];
-            a.reloadUntil=0;a.switchUntil=sim.tick()+config_.weapons[a.weaponIndex].switchTicks;
+            a.reloadUntil=0;
+            a.switchUntil=(a.owned&(1u<<a.weaponIndex))?sim.tick()+config_.weapons[a.weaponIndex].switchTicks:sim.tick();
         }
         a.input.buttons&=~uint32_t(WeaponMask);
         const auto& weapon=config_.weapons[a.weaponIndex];
