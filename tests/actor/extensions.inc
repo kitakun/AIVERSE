@@ -19,7 +19,7 @@ void testRoomSetup(actor::ActorSetupContext& c) {
 void testRoomTick(actor::ActorTickContext& c) {
     auto* s=c.sim.world().resource<TestRoomState>();
     if(c.tick()>0&&c.tick()%10==0&&s->counter<8&&!s->pinned)++s->counter;
-    if(!s->open&&c.tick()>=uint32_t(c.map["testRoom"].getInt("openAt",40))){CHECK(c.removeBox(s->doorId));CHECK(!c.removeBox(s->doorId));s->open=true;(void)c.rng().next();CHECK(!c.declareNavRegion({},{}));}
+    if(!s->open&&c.tick()>=uint32_t(c.map["testRoom"].getInt("openAt",40))){CHECK(c.removeBox(s->doorId));CHECK(!c.removeBox(s->doorId));s->open=true;(void)c.rng().next();CHECK(c.declareNavRegion({},{})==0);}
 }
 // Hook 4. 1: toggle door (open it), 2: set counter to arg (pins it), 3: counter += arg (pins it; not idempotent, so it shows double delivery).
 std::vector<std::array<uint32_t,3>> commandLog;   // slot, id, arg of every delivered command
@@ -193,6 +193,100 @@ void extensionCommands() {
     CHECK(last==7);
     std::puts("actor extension commands passed");
 }
+// Hook 2b: nav regions declared and removed at tick time. The "ship" extension holds the bot in a small pen (setup boxes), and at
+// map testShip.buildAt it removes the pen, builds a 24 m room with a door gap on +Z and declares the room's nav region; at
+// removeAt it removes the region again. Mode "mass" instead adds 200 boxes and 20 regions in that one tick.
+struct ShipState { uint32_t pen[4]{};uint32_t region=0;bool built=false,removed=false; };
+actor::ActorExtension shipExtension() {
+    actor::ActorExtension e;e.name="test.ship";
+    e.wants=[](const Json&,const Json& map){return map["testShip"].isObject();};
+    e.access=[]{SystemAccess a;a.writeResource<ShipState>();return a;};
+    e.setup=[](actor::ActorSetupContext& c){
+        auto at=roomAt;ShipState s;
+        s.pen[0]=c.addBox({at(-11.2,0,-11.2),at(-10.8,3,-8.8)});s.pen[1]=c.addBox({at(-9.2,0,-11.2),at(-8.8,3,-8.8)});
+        s.pen[2]=c.addBox({at(-11.2,0,-11.2),at(-8.8,3,-10.8)});s.pen[3]=c.addBox({at(-11.2,0,-9.2),at(-8.8,3,-8.8)});
+        for(auto id:s.pen)CHECK(id!=0);
+        c.sim.world().setResource<ShipState>(s);
+        c.config().bots=c.map["testShip"]["bots"];
+        CHECK(c.declareNavRegion({at(-2,-1,-2),at(2,5,2)},at(0,0.01,3))==1);    // a setup region: id 1, not World state
+        CHECK(!c.removeNavRegion(1));
+    };
+    e.tick=[](actor::ActorTickContext& c){
+        auto* s=c.sim.world().resource<ShipState>();const auto& block=c.map["testShip"];auto at=roomAt;
+        if(!s->built&&c.tick()>=uint32_t(block.getInt("buildAt",100))){
+            s->built=true;
+            if(block.getBool("mass")){
+                const auto before=c.collision().colliders().size();
+                for(int i=0;i<200;++i)CHECK(c.addBox({at(-100+(i%20)*4,0,-60+(i/20)*4),at(-99+(i%20)*4,1,-59+(i/20)*4)})!=0);
+                CHECK(c.collision().colliders().size()==before+200);
+                for(int i=0;i<20;++i)CHECK(c.declareNavRegion({at(-100+i*8,-1,-62),at(-93+i*8,3,-52)},at(-97+i*8,0.01,-50))==uint32_t(2+i));
+                CHECK(c.declareNavRegion({},{})==0&&c.declareNavRegion({at(1,1,1),at(0,0,0)},{})==0&&c.declareNavRegion({at(0,0,0),at(500,1,500)},{})==0);   // invalid
+                return;
+            }
+            for(auto id:s->pen)CHECK(c.removeBox(id));
+            CHECK(c.addBox({at(-12.2,0,-12.2),at(12.2,3,-11.8)})&&c.addBox({at(-12.2,0,-12.2),at(-11.8,3,12.2)})&&c.addBox({at(11.8,0,-12.2),at(12.2,3,12.2)})&&
+                  c.addBox({at(-12.2,0,11.8),at(-1.5,3,12.2)})&&c.addBox({at(1.5,0,11.8),at(12.2,3,12.2)}));
+            if(!block.getBool("noRegion")){s->region=c.declareNavRegion({at(-16,-1,-16),at(16,5,16)},at(0,0.01,14.5));CHECK(s->region==2);}
+        }
+        const auto removeAt=uint32_t(block.getInt("removeAt",0));
+        if(removeAt&&s->built&&!s->removed&&c.tick()>=removeAt){s->removed=true;CHECK(c.removeNavRegion(s->region));CHECK(!c.removeNavRegion(s->region));}
+    };
+    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<ShipState>();h.u32(s->region);h.u32(s->built);h.u32(s->removed);for(auto id:s->pen)h.u32(id);};
+    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<ShipState>();a(s.pen[0],s.pen[1],s.pen[2],s.pen[3],s.region,s.built,s.removed);};
+    e.load=[](Simulation& sim,Archive& a){ShipState s;a(s.pen[0],s.pen[1],s.pen[2],s.pen[3],s.region,s.built,s.removed);if(!a.ok())return false;sim.world().setResource<ShipState>(s);return true;};
+    return e;
+}
+void extensionTickNav() {
+    actor::registerActorExtension(shipExtension());
+    auto rules=roomRules();
+    auto withBlock=[&](const std::string& block){
+        return Json::parse(R"({"players":[{"team":1},{"team":2,"bot":true}],"spawns":[[-40,0.01,-40],[-10,0.01,-10]],"loot":[{"pos":[-20,0.01,30],"type":1,"count":1}],"colliders":[{"id":1,"min":[-128,-2,-128],"max":[128,0,128]}],"testShip":)"+block+"}");
+    };
+    const std::string base=R"("bots":{},"buildAt":100)";
+    auto inRoom=[](Vec3 p){return fxAbs(p.x)<Real::fromRatio(118,10)&&fxAbs(p.z)<Real::fromRatio(118,10);};
+    auto navCount=[](Simulation& s){actor::ActorExtensionNet net;actor::host(s).extensionNet(s,1,net);actor::ActorExtensionTable t;CHECK(actor::decodeExtensionTable(net.table,t));return t.nav.size();};
+    auto runTo=[&](Simulation& s,uint32_t tick){while(s.tick()<tick)s.step();};
+    auto mapA=withBlock("{"+base+"}"),mapNoRegion=withBlock("{"+base+R"(,"noRegion":true})"),mapRemoved=withBlock("{"+base+R"(,"removeAt":150})");
+    // The bot is penned until tick 100; with the region declared at tick 100 it finds the door and goes out.
+    auto a=simulation(rules,mapA);auto& host=actor::host(*a);
+    CHECK(navCount(*a)==1);                                             // the setup region only
+    runTo(*a,95);CHECK(inRoom(character(*a,2).pos)&&navCount(*a)==1);
+    const auto checksum99=a->checksum();runTo(*a,99);
+    const auto rebuilds=host.navigationRebuilds();
+    a->step();a->step();CHECK(a->world().resourceConst<actor::ActorExtensionBoxes>()->regions.size()==1&&navCount(*a)==2&&host.navigationRebuilds()==rebuilds+1);
+    (void)checksum99;
+    bool out=false;uint32_t outTick=0;
+    for(int i=0;i<900&&!out;++i){a->step();if(character(*a,2).pos.z>Real::fromRatio(125,10)){out=true;outTick=a->tick();}}
+    CHECK(out);std::printf("actor extension tick nav: bot left the ship room at tick %u (region declared at 100)\n",outTick);
+    // Without the region the bot stays in the room (straight steering into the wall).
+    auto none=simulation(rules,mapNoRegion);runTo(*none,100+uint32_t(outTick)-100+200);
+    CHECK(inRoom(character(*none,2).pos)&&navCount(*none)==1);
+    // The state hash differs at tick 100 between declaring and not declaring.
+    auto a101=simulation(rules,mapA),n101=simulation(rules,mapNoRegion);runTo(*a101,101);runTo(*n101,101);CHECK(a101->checksum()!=n101->checksum());
+    // Save at 90, load, run to 200: the same hash as the straight run; also a save with the region in it, and a rollback.
+    auto straight=simulation(rules,mapA);SimSnapshot snap;std::string saved90,saved120;
+    for(uint32_t i=0;i<200;++i){if(i==90){straight->saveState(snap);saved90=straight->serialize();}if(i==120)saved120=straight->serialize();straight->step();}
+    const auto target=straight->checksum();
+    auto r90=simulation(rules,mapA);CHECK(r90->deserialize(saved90)&&r90->tick()==90&&navCount(*r90)==1);runTo(*r90,200);CHECK(r90->checksum()==target&&navCount(*r90)==2);
+    auto r120=simulation(rules,mapA);CHECK(r120->deserialize(saved120)&&navCount(*r120)==2);runTo(*r120,200);CHECK(r120->checksum()==target&&character(*r120,2).pos==character(*straight,2).pos);
+    straight->loadState(snap);CHECK(straight->tick()==90&&navCount(*straight)==1);runTo(*straight,200);CHECK(straight->checksum()==target&&navCount(*straight)==2);
+    auto corrupt=saved120;corrupt[corrupt.size()/2]^=0x5a;auto victim=simulation(rules,mapA);CHECK(!victim->deserialize(corrupt));
+    // Removal at 150: the bot is still in the room then and, as with no region, never leaves; the hash differs from the run without removal.
+    auto rem=simulation(rules,mapRemoved);runTo(*rem,149);CHECK(inRoom(character(*rem,2).pos)&&navCount(*rem)==2);
+    runTo(*rem,152);CHECK(navCount(*rem)==1&&rem->world().resourceConst<actor::ActorExtensionBoxes>()->regions.empty());
+    runTo(*rem,100+outTick-100+200);CHECK(inRoom(character(*rem,2).pos));
+    auto keep=simulation(rules,mapA);runTo(*keep,200);auto rem200=simulation(rules,mapRemoved);runTo(*rem200,200);CHECK(keep->checksum()!=rem200->checksum());
+    auto remSaved=simulation(rules,mapRemoved);for(int i=0;i<160;++i)remSaved->step();const auto bytes=remSaved->serialize();auto remLoaded=simulation(rules,mapRemoved);
+    CHECK(remLoaded->deserialize(bytes)&&navCount(*remLoaded)==1);runTo(*remSaved,260);runTo(*remLoaded,260);CHECK(remLoaded->checksum()==remSaved->checksum());
+    // 200 boxes and 20 regions in one tick: one navmesh rebuild.
+    auto mass=simulation(rules,withBlock(R"({"bots":{},"buildAt":50,"mass":true})"));auto& massHost=actor::host(*mass);
+    runTo(*mass,50);const auto before=massHost.navigationRebuilds();mass->step();
+    CHECK(mass->world().resourceConst<actor::ActorExtensionBoxes>()->boxes.size()==4+200&&mass->world().resourceConst<actor::ActorExtensionBoxes>()->regions.size()==20);
+    CHECK(massHost.navigationRebuilds()==before+1&&navCount(*mass)==21);
+    runTo(*mass,60);CHECK(massHost.navigationRebuilds()==before+1);        // nothing changed afterwards: no rebuild
+    std::printf("actor extension tick nav: 200 boxes + 20 regions -> %llu navmesh rebuild(s)\n",(unsigned long long)(massHost.navigationRebuilds()-before));
+    std::puts("actor extension tick nav passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -272,5 +366,6 @@ void actorExtensions() {
     CHECK(botB->checksum()==botA->checksum()&&character(*botB,2).pos==character(*botA,2).pos);
     extensionReplication();
     extensionCommands();
+    extensionTickNav();
     std::puts("actor extension hooks passed");
 }

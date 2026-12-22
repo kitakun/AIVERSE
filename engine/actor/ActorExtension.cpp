@@ -33,11 +33,8 @@ Config& ActorExtensionContext::config() {
 }
 uint32_t ActorExtensionContext::addBox(world::Bounds bounds) { return host_.addExtensionBox(sim,bounds); }
 bool ActorExtensionContext::removeBox(uint32_t id) { return host_.removeExtensionBox(sim,id); }
-bool ActorExtensionContext::declareNavRegion(world::Bounds bounds,Vec3 door) {
-    if(!setup_)return false;
-    host_.buildingRegions_.push_back({bounds,door,{},{}});
-    return true;
-}
+uint32_t ActorExtensionContext::declareNavRegion(world::Bounds bounds,Vec3 door) { return host_.declareExtensionRegion(sim,bounds,door,setup_); }
+bool ActorExtensionContext::removeNavRegion(uint32_t id) { return !setup_&&host_.removeExtensionRegion(sim,id); }
 // ---------------------------------------------------------------- host
 uint32_t ActorHost::addExtensionBox(Simulation& sim,world::Bounds b) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
@@ -52,6 +49,42 @@ bool ActorHost::removeExtensionBox(Simulation& sim,uint32_t id) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
     if(!table||!table->boxes.erase(id))return false;
     collision_.remove(id);
+    return true;
+}
+uint32_t ActorHost::declareExtensionRegion(Simulation& sim,world::Bounds b,Vec3 door,bool setup) {
+    if(setup){   // unchanged: no validation, not World state
+        buildingRegions_.push_back({b,door,{},{}});
+        return uint32_t(buildingRegions_.size()-firstExtensionRegion_);
+    }
+    auto* table=sim.world().resource<ActorExtensionBoxes>();
+    if(!table||table->regionsDeclared>=4096)return 0;
+    const Real limit=config_.worldLimit;
+    for(auto c:{b.min.x,b.min.z,b.max.x,b.max.z})if(fxAbs(c)>limit)return 0;
+    if(!(b.min.x<b.max.x&&b.min.y<b.max.y&&b.min.z<b.max.z)||fxAbs(b.min.y)>1000_fx||fxAbs(b.max.y)>1000_fx)return 0;
+    if((b.max.x-b.min.x)*(b.max.z-b.min.z)*4_fx>60000_fx)return 0;   // navmesh cell budget at 0.5 m cells
+    if(setupRegionCount_+size_t(table->regionsDeclared)+1>4096)return 0;
+    const uint32_t id=uint32_t(setupRegionCount_)+(++table->regionsDeclared);
+    table->regions[id]={b,door};
+    return id;
+}
+bool ActorHost::removeExtensionRegion(Simulation& sim,uint32_t id) {
+    auto* table=sim.world().resource<ActorExtensionBoxes>();
+    return table&&table->regions.erase(id)>0;
+}
+// buildingRegions_ = generated buildings, setup regions, then the World's tick-time regions in id order.
+bool ActorHost::applyExtensionRegions(const Simulation& sim) {
+    const auto* table=sim.world().resourceConst<ActorExtensionBoxes>();
+    const size_t base=firstExtensionRegion_+setupRegionCount_;
+    std::vector<uint32_t> ids;if(table)for(const auto& [id,r]:table->regions)ids.push_back(id);
+    bool same=ids==tickRegionIds_&&buildingRegions_.size()==base+ids.size();
+    if(same)for(size_t i=0;i<ids.size();++i){
+        const auto& r=table->regions.at(ids[i]);const auto& have=buildingRegions_[base+i];
+        if(!sameBounds(r.bounds,have.bounds)||!(r.door==have.door)){same=false;break;}
+    }
+    if(same)return false;
+    buildingRegions_.resize(base);
+    for(auto id:ids){const auto& r=table->regions.at(id);buildingRegions_.push_back({r.bounds,r.door,{},{}});}
+    tickRegionIds_=std::move(ids);
     return true;
 }
 // The SpatialWorld (host member, not World state) follows the World resource: after rollback or load a door that was open
@@ -73,7 +106,8 @@ void ActorHost::syncExtensionCollision(Simulation& sim) {
     if(const auto* table=sim.world().resourceConst<ActorExtensionBoxes>()){
         if(!applyExtensionBoxes(collision_,table->boxes))throw std::logic_error("actor extension: a saved box is invalid");
     }
-    if(collision_.mutationVersion()!=extensionNavVersion_){
+    const bool regionsChanged=applyExtensionRegions(sim);
+    if(regionsChanged||collision_.mutationVersion()!=extensionNavVersion_){
         std::string error;
         if(!rebuildBotNavigation(&error))throw std::runtime_error(error);
         extensionNavVersion_=collision_.mutationVersion();
@@ -81,13 +115,14 @@ void ActorHost::syncExtensionCollision(Simulation& sim) {
 }
 void ActorHost::setupExtensions(Simulation& sim,const Json& rules,const Json& map) {
     extensions_=actorExtensionsFor(rules,map);
-    firstExtensionRegion_=buildingRegions_.size();
+    firstExtensionRegion_=buildingRegions_.size();setupRegionCount_=0;tickRegionIds_.clear();
     extensionRules_.reset();extensionMap_.reset();
     if(extensions_.empty())return;
     if(streamManifest_.getBool("async"))throw JsonError("actor extensions: not supported with an async world stream");
     extensionRules_=std::make_shared<const Json>(rules);extensionMap_=std::make_shared<const Json>(map);
     sim.world().setResource<ActorExtensionBoxes>();
     for(auto& e:extensions_)if(e.setup){ActorSetupContext ctx(*this,sim,rules,map,true);e.setup(ctx);}
+    setupRegionCount_=buildingRegions_.size()-firstExtensionRegion_;
     sim.addStateRestoredHook([this](Simulation& s){syncExtensionCollision(s);});
 }
 void ActorHost::tickExtensions(Simulation& sim) {
@@ -111,6 +146,13 @@ void ActorHost::hashExtensions(const Simulation& sim,Hasher& hash) const {
         for(const auto& [id,b]:table->boxes){
             hash.u32(id);
             for(auto v:{b.min.x,b.min.y,b.min.z,b.max.x,b.max.y,b.max.z})hash.fx(v);
+        }
+        if(table->regionsDeclared){   // tick-time regions only: maps that never declare one hash as before
+            hash.u32(table->regionsDeclared);hash.u64(table->regions.size());
+            for(const auto& [id,r]:table->regions){
+                hash.u32(id);
+                for(auto v:{r.bounds.min.x,r.bounds.min.y,r.bounds.min.z,r.bounds.max.x,r.bounds.max.y,r.bounds.max.z,r.door.x,r.door.y,r.door.z})hash.fx(v);
+            }
         }
     }
     for(const auto& e:extensions_){hash.str(e.name);if(e.hashState)e.hashState(sim,hash);}
@@ -173,6 +215,19 @@ bool ActorHost::serializeExtensions(Simulation& sim,Archive& archive) {
     if(!archive.writing())list.resize(n);
     for(auto& [id,b]:list){archive(id);io(archive,b.min);io(archive,b.max);}
     if(!archive.ok())return false;
+    {   // tick-time nav regions
+        std::vector<std::pair<uint32_t,ActorExtensionRegion>> regions;
+        if(archive.writing())for(const auto& [id,r]:table.regions)regions.emplace_back(id,r);
+        archive(table.regionsDeclared);
+        const uint32_t m=archive.count(regions.size(),40);
+        if(!archive.ok()||m>4096||table.regionsDeclared>4096)return false;
+        if(!archive.writing())regions.resize(m);
+        for(auto& [id,r]:regions){archive(id);io(archive,r.bounds.min);io(archive,r.bounds.max);io(archive,r.door);}
+        if(!archive.ok())return false;
+        if(!archive.writing())for(const auto& [id,r]:regions){
+            if(id<=setupRegionCount_||id>setupRegionCount_+table.regionsDeclared||!table.regions.emplace(id,r).second)return false;
+        }
+    }
     if(!archive.writing())for(const auto& [id,b]:list){
         if(id<kExtensionColliderBase||id>=kExtensionColliderEnd||id>=table.next||!table.boxes.emplace(id,b).second)return false;
     }

@@ -25,12 +25,16 @@ struct Config;
 // Collider ids of extension boxes (map colliders < 0x40000000, buildings 0x40000000.., rotated triangles 0x50000000..).
 constexpr uint32_t kExtensionColliderBase=0x60000000,kExtensionColliderEnd=0x70000000;
 // World resource, present only on maps with an active extension: the static boxes the extensions added and their ids.
+// A nav region declared (or removed) at tick time lives in the same resource; regions declared in setup are not state (setup
+// is re-run on every host) and keep their ids 1..N, tick-time ids continue from N+1 and are never reused.
+struct ActorExtensionRegion { world::Bounds bounds;Vec3 door{}; };
 struct ActorExtensionBoxes {
     std::map<uint32_t,world::Bounds> boxes;
     uint32_t next=kExtensionColliderBase;   // ids are never reused
+    uint32_t regionsDeclared=0;             // tick-time regions ever declared (0: nothing below is hashed or saved beyond a zero)
+    std::map<uint32_t,ActorExtensionRegion> regions;
 };
-// What an extension may do. Setup and tick share the type; declareNavRegion and config are setup-only,
-// rng is tick-only (see below).
+// What an extension may do. Setup and tick share the type; config is setup-only, rng is tick-only (see below).
 class ActorExtensionContext {
 public:
     Simulation& sim;
@@ -48,10 +52,13 @@ public:
     // Static axis-aligned box in the extension id range; returns its collider id, 0 when invalid or out of ids.
     uint32_t addBox(world::Bounds bounds);
     bool removeBox(uint32_t id);   // false when `id` is not an extension box
-    // Setup only: a navmesh region like a generated building's: library bots standing in `bounds` get a navmesh built from
-    // the collision (rebuilt after every collision change) and leave through `door` (a point just outside the entrance)
-    // when their goal lies outside the bounds. False outside setup.
-    bool declareNavRegion(world::Bounds bounds,Vec3 door);
+    // A navmesh region like a generated building's: library bots standing in `bounds` get a navmesh built from the collision
+    // and leave through `door` (a point just outside the entrance) when their goal lies outside the bounds. Setup or tick;
+    // returns the region id, 0 when invalid (bounds must be ordered, inside the world limit and within the navmesh cell budget).
+    // Tick-time regions are World state (hashed, saved, rolled back). Navmeshes are rebuilt once, at the end of the extension
+    // tick, after any number of boxes / regions changed.
+    uint32_t declareNavRegion(world::Bounds bounds,Vec3 door);
+    bool removeNavRegion(uint32_t id);   // tick-declared regions only; false for a setup region or an unknown id
 private:
     friend class ActorHost;
     ActorExtensionContext(ActorHost& host,Simulation& s,const Json& r,const Json& m,bool setup):sim(s),rules(r),map(m),host_(host),setup_(setup) {}

@@ -325,11 +325,16 @@ private:
     void hashExtensions(const Simulation&,Hasher&) const;
     bool serializeExtensions(Simulation&,Archive&);
     void syncExtensionCollision(Simulation&);   // SpatialWorld := ActorExtensionBoxes, then rebuild derived navigation when collision changed
+    uint32_t declareExtensionRegion(Simulation&,world::Bounds,Vec3 door,bool setup);
+    bool removeExtensionRegion(Simulation&,uint32_t id);
+    bool applyExtensionRegions(const Simulation&);   // buildingRegions_ tail := setup regions + World regions; true when it changed
     uint32_t addExtensionBox(Simulation&,world::Bounds);
     bool removeExtensionBox(Simulation&,uint32_t id);
     std::vector<ActorExtension> extensions_;
     std::shared_ptr<const Json> extensionRules_,extensionMap_;   // what the tick context shows (only with an active extension)
     size_t firstExtensionRegion_=0;       // buildingRegions_[firstExtensionRegion_..] were declared by extensions
+    size_t setupRegionCount_=0;           // regions declared in setup: buildingRegions_[first .. first+count)
+    std::vector<uint32_t> tickRegionIds_; // ids of the regions after them, in id order (host-local mirror of the World resource)
     uint64_t extensionNavVersion_=0;      // collision_.mutationVersion() the bot meshes were built from (host-local, never saved)
     std::vector<world::Bounds> ladders_,sites_;
     std::map<uint32_t,Real> penetrable_;
