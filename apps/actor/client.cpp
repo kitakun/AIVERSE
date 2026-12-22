@@ -47,6 +47,7 @@
 #include <fstream>
 #include <unordered_map>
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <iterator>
 #include <chrono>
@@ -111,6 +112,13 @@ struct App {
             if(counters.life==c.life) {
                 if(c.shots>counters.shots) {
                     fx::SpectraFxEntityEffects::Pose muzzle=pose;
+                    if(c.slot!=local.slot || localThirdPerson) {
+                        // Third person: at the weapon's barrel, along the aim.
+                        const float a=c.slot==local.slot?look.yaw*6.28318530718f:float(c.yaw.toDouble())*6.28318530718f;
+                        const float p=c.slot==local.slot?look.pitch*6.28318530718f:float(c.pitch.toDouble())*6.28318530718f;
+                        const auto weaponAt=weaponPoseFor(c,pose.position,a,p);
+                        muzzle={weaponAt.muzzle,weaponAt.aim};
+                    } else
                     muzzle.position=muzzle.position+render::float3{0,1.5f,0};
                     fxe.cue(id,"fired",muzzle);
                     fxe.cueAt(fxRule({"weapon:"+std::to_string(c.weaponIndex)}),"fired",muzzle);
@@ -174,6 +182,130 @@ struct App {
         packet.color=color;
         packet.flags=flags;
         genericSceneView.submitMesh(renderer,packet);
+    }
+    // Third-person weapon presentation (hook 9): a procedural weapon mesh in the
+    // character's hand and the muzzle the `fired` cue comes from. Presentation
+    // only; the first-person overlay stays for the local player in first person
+    // (and for possessed cameras/robots later).
+    struct WeaponSocket {
+        std::string bone="hand.R";
+        std::array<float,3> offset{0,0,0},rotation{0,0,0}; // metres / degrees, hand-bone local
+        float scale=1.5f; // placeholder weapon size; chunky so it reads from a shoulder camera
+    };
+    WeaponSocket weaponSocket;                        // rules.actor.visual.weaponSocket
+    std::vector<WeaponSocket> weaponSocketWeapons;    // optional per-weapon offset/rotation
+    int weaponBone=-1;                                // node of the hand bone, -1: procedural anchor
+    bool localThirdPerson=false;                      // local body drawn by the shoulder camera
+    std::map<uint8_t,std::pair<uint32_t,uint32_t>> weaponShotSeen; // slot -> life, shots
+    std::map<uint8_t,float> weaponFlash;              // slot -> seconds of 3D muzzle flash left
+    struct WeaponPose {render::mat4 world;render::float3 muzzle{},aim{0,0,1};};
+    void loadWeaponSocket() {
+        const auto read=[](const Json& j,WeaponSocket& out) {
+            if(!j.isObject())return;
+            for(const char* key:{"offset","rotation"}) {
+                if(!j[key].isArray())continue;
+                auto& dst=key[0]=='o'?out.offset:out.rotation;
+                size_t i=0;
+                for(const auto& v:j[key].items())if(i<3)dst[i++]=float(v.toDouble(0.0));
+            }
+        };
+        const auto& socket=rules["actor"]["visual"]["weaponSocket"];
+        weaponSocket={};weaponSocketWeapons.clear();weaponBone=-1;
+        if(socket.isObject()) {
+            if(const auto bone=socket.getStr("bone");!bone.empty())weaponSocket.bone=bone;
+            read(socket,weaponSocket);
+            weaponSocket.scale=std::clamp(float(socket["scale"].toDouble(1.5)),0.1f,10.f);
+            for(const auto& w:socket["weapons"].items()) {
+                weaponSocketWeapons.emplace_back();
+                read(w,weaponSocketWeapons.back());
+            }
+        }
+        if(!characterModel)return;
+        const auto lower=[](std::string v){for(auto& ch:v)ch=char(std::tolower((unsigned char)ch));return v;};
+        for(const auto& name:{weaponSocket.bone,std::string("hand.R"),std::string("hand_r"),std::string("RightHand"),
+                              std::string("mixamorig:RightHand"),std::string("Right Hand")}) {
+            for(size_t i=0;i<characterModel->nodes.size()&&weaponBone<0;++i)
+                if(lower(characterModel->nodes[i].name)==lower(name))weaponBone=int(i);
+            if(weaponBone>=0)break;
+        }
+        if(weaponBone<0)std::fprintf(stderr,"FPS weapon socket: no hand bone '%s' in the character model, using the body anchor\n",weaponSocket.bone.c_str());
+    }
+    // 0 pistol, 1 rifle, 2 shotgun: same classification as the first-person overlay.
+    static int weaponKind(const actor::WeaponConfig& w){return w.pellets>1?2:(w.range>=700_fx?1:0);}
+    static float weaponMuzzleZ(int kind){return kind==2?0.8f:(kind==1?0.83f:0.22f);}
+    // `hand` is the character world matrix times the hand bone (nullptr: no bone, the weapon is
+    // anchored on the body and follows the aim). Weapon space: +Z forward, origin at the grip.
+    WeaponPose weaponPose(const actor::CharacterSnapshot& c,render::float3 position,float yaw,float pitch,
+                          const render::mat4* hand) const {
+        const auto& weapon=config.weapons[std::min(size_t(c.weaponIndex),config.weapons.size()-1)];
+        const auto aim=render::mat4::rotateY(yaw)*render::mat4::rotateX(-pitch);
+        WeaponPose out;
+        const auto size=render::mat4::scale({weaponSocket.scale,weaponSocket.scale,weaponSocket.scale});
+        if(hand) {
+            const auto* extra=c.weaponIndex<weaponSocketWeapons.size()?&weaponSocketWeapons[c.weaponIndex]:nullptr;
+            const float rad=0.017453292f;
+            std::array<float,3> o=weaponSocket.offset,r=weaponSocket.rotation;
+            if(extra)for(int i=0;i<3;++i){o[i]+=extra->offset[i];r[i]+=extra->rotation[i];}
+            out.world=*hand*render::mat4::translate({o[0],o[1],o[2]})*render::mat4::rotateY(r[1]*rad)
+                *render::mat4::rotateX(r[0]*rad)*render::mat4::rotateZ(r[2]*rad)*size;
+        } else {
+            const float height=float(actor::stanceHeight(c,config.motor).toDouble());
+            out.world=render::mat4::translate(position+render::mat4::rotateY(yaw).transformDir({-0.4f,height*0.66f,0.3f}))*aim*size;
+        }
+        out.muzzle=out.world.transformPoint({0,0,weaponMuzzleZ(weaponKind(weapon))});
+        out.aim=render::normalize(aim.transformDir({0,0,1}));
+        return out;
+    }
+    // Same body transform as the character draw, for effects that run before it.
+    WeaponPose weaponPoseFor(const actor::CharacterSnapshot& c,render::float3 position,float yaw,float pitch) {
+        const auto found=characterEntities.find(c.slot);
+        if(weaponBone>=0 && !characterBakedCrowd && found!=characterEntities.end()) {
+            const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
+            if(posed && posed->valid && size_t(weaponBone)<posed->matrices.size()) {
+                auto world=render::mat4::translate(position+render::float3{0,characterHeightOffset,0})
+                    *render::mat4::rotateY(yaw)*render::mat4::scale({characterScale,characterScale,characterScale});
+                if(config.locomotion) {
+                    const auto& traversal=characterPresentation.get<Traversal>(found->second);
+                    if(traversal.wall>0 || traversal.pull>0)world=world*traversal.body();
+                }
+                const auto hand=world*posed->matrices[weaponBone];
+                return weaponPose(c,position,yaw,pitch,&hand);
+            }
+        }
+        return weaponPose(c,position,yaw,pitch,nullptr);
+    }
+    void drawWeapon(::aiverse::view::ScenePacketBatch& batch,const actor::CharacterSnapshot& c,const WeaponPose& pose,float flash) {
+        const auto& weapon=config.weapons[std::min(size_t(c.weaponIndex),config.weapons.size()-1)];
+        const int kind=weaponKind(weapon);
+        // Staged with the characters, in the same ordered View stream.
+        const auto box=[&](const render::mat4& world,render::float4 color,float emissive) {
+            ::aiverse::view::MeshObject packet;
+            packet.mesh=&cube;packet.world=world;packet.color=color;packet.emissive=emissive;
+            batch.add(std::move(packet));
+        };
+        const auto part=[&](render::float3 center,render::float3 size,render::float4 color) {
+            box(pose.world*render::mat4::translate({center.x,center.y-size.y*0.5f,center.z})
+                *render::mat4::scale(size),color,0.f);
+        };
+        const render::float4 steel{0.32f,0.35f,0.4f,1},dark{0.14f,0.15f,0.17f,1};
+        if(kind==0) {
+            part({0,0.02f,0.1f},{0.05f,0.07f,0.22f},steel);
+            part({0,-0.06f,0.0f},{0.045f,0.11f,0.06f},dark);
+        } else if(kind==1) {
+            part({0,0.02f,0.25f},{0.06f,0.09f,0.55f},steel);
+            part({0,0.03f,0.65f},{0.03f,0.03f,0.36f},dark);
+            part({0,-0.02f,-0.15f},{0.05f,0.12f,0.22f},dark);
+            part({0,-0.08f,0.1f},{0.04f,0.1f,0.05f},dark);
+        } else {
+            part({0,0.02f,0.2f},{0.07f,0.09f,0.45f},steel);
+            part({0,0.03f,0.6f},{0.045f,0.045f,0.4f},dark);
+            part({0,-0.02f,-0.12f},{0.06f,0.12f,0.26f},dark);
+        }
+        if(flash>0) {
+            const float size=0.12f+flash*1.2f;
+            box(pose.world*render::mat4::translate({0,-size*0.5f,weaponMuzzleZ(kind)+size*0.5f})
+                *render::mat4::scale({size,size,size*1.6f}),{1.f,0.85f,0.3f,1},4.f);
+        }
     }
     // Client-only visual ECS: never add float poses to the authoritative FPS Simulation.
     World characterPresentation;
@@ -423,6 +555,7 @@ struct App {
         gui.init(device,"engine/assets/fonts/ui.ttf",17);
         render::MeshBuilder builder;builder.color(render::rgba(255,255,255)).box({0,0.5f,0},{1,1,1});cube=builder.upload(device);
         loadAnimatedCharacter(device);
+        loadWeaponSocket();
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/assets/lang"});
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
@@ -1121,6 +1254,7 @@ struct App {
                                             look.yaw,look.pitch,float(dt),probe,cam);
             shoulder.profile.height=standingHeight;
         }
+        localThirdPerson=showLocalBody;
         if(traversalLife!=actor.life || actor.health<=0 || actor.vehicle || !config.locomotion)
             localTraversal={};
         traversalLife=actor.life;
@@ -1158,6 +1292,11 @@ struct App {
                 cue.action=fx::SpectraFxCue::Action::Play;
                 cue.position=localEye+forward*0.8f;
                 cue.direction=forward;
+                if(localThirdPerson) {
+                    const auto weaponAt=weaponPoseFor(actor,visual(world::relativeTo(actor.pos,origin,32)),
+                        look.yaw*6.28318530718f,look.pitch*6.28318530718f);
+                    cue.position=weaponAt.muzzle;cue.direction=weaponAt.aim;
+                }
                 fxScene.enqueueCue(std::move(cue),true,fxScene.cueEpoch());
             }
             presentEntityEffects(float(std::clamp(dt,0.0,0.1)),actor,origin);
@@ -1283,6 +1422,17 @@ struct App {
                         }
                     }
                 }
+            }
+            if(remote.health>0) {
+                // Every drawn character holds its weapon (hook 9); remotes also in first person.
+                const float yaw=remote.slot==actor.slot?look.yaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
+                const float pitch=remote.slot==actor.slot?look.pitch*6.28318530718f:float(remote.pitch.toDouble()*6.283185307179586);
+                auto& seen=weaponShotSeen[remote.slot];
+                float& flashLeft=weaponFlash[remote.slot];
+                if(seen.first==remote.life && remote.shots>seen.second)flashLeft=0.09f;
+                seen={remote.life,remote.shots};
+                flashLeft=std::max(0.f,flashLeft-float(dt));
+                drawWeapon(remotePackets,remote,weaponPoseFor(remote,position,yaw,pitch),flashLeft);
             }
             if(!animated) {
                 auto transform=render::mat4::translate(position)*render::mat4::scale({0.6f,float(actor::stanceHeight(remote,config.motor).toDouble()),0.6f});
@@ -1425,15 +1575,18 @@ struct App {
             for(float sign:{-1.f,1.f}){draw->AddLine({x+sign*8,y+8},{x+sign*14,y+14},IM_COL32(255,100,60,255),2);draw->AddLine({x+sign*8,y-8},{x+sign*14,y-14},IM_COL32(255,100,60,255),2);}
         }
         // Procedural placeholder viewmodel: distinct silhouettes, no external art dependency.
+        // Shoulder camera: the weapon is a mesh in the character's hand instead (hook 9).
         float w=float(platform::windowWidth()),h=float(platform::windowHeight());
         float gx=w*(aimHeld?0.5f:0.65f),gy=h*(aimHeld?0.65f:0.79f)+float(flash)*110;
         if(actor.velocity.xz().lengthSq()>1_fx)gy+=std::sin(float(viewTime)*10)*3;
         if(actor.reloadUntil)gy+=45+std::sin(float(viewTime)*8)*20;
         float barrel=weapon.pellets>1?35.f:(weapon.range>=700_fx?13.f:22.f);
+        if(!localThirdPerson) {
         draw->AddQuadFilled({gx-38,h},{gx+70,h},{gx+35,gy+45},{gx-25,gy+45},IM_COL32(44,51,59,255));
         draw->AddRectFilled({gx-barrel,gy},{gx+barrel,gy+105},IM_COL32(80,91,103,255),4);
         draw->AddRectFilled({gx-5,gy-5},{gx+5,gy+10},IM_COL32(160,175,185,255),2);
         if(flash>0){draw->AddTriangleFilled({gx-35,gy-10},{gx+30,gy-5},{gx,gy-70},IM_COL32(255,210,70,230));draw->AddLine({gx,gy-30},{x,y},IM_COL32(255,225,140,150),1.5f);}
+        }   // !localThirdPerson
         if(aimHeld&&(weapon.range>=700_fx||(actor.attachments[actor.weaponIndex]&1))){
             float radius=h*0.38f;draw->AddRectFilled({0,0},{x-radius,h},IM_COL32_BLACK);draw->AddRectFilled({x+radius,0},{w,h},IM_COL32_BLACK);draw->AddRectFilled({x-radius,0},{x+radius,y-radius},IM_COL32_BLACK);draw->AddRectFilled({x-radius,y+radius},{x+radius,h},IM_COL32_BLACK);draw->AddCircle({x,y},radius,IM_COL32_BLACK,64,12);draw->AddLine({x-radius,y},{x+radius,y},IM_COL32_BLACK);draw->AddLine({x,y-radius},{x,y+radius},IM_COL32_BLACK);
         }

@@ -373,6 +373,11 @@ world, and computes remote actor poses per render frame. Invalid model/graph
 assets retain the previous box rendering fallback. The procedural first-person
 weapon remains unchanged. This path requires a real model and visual testing.
 
+Third person (shoulder camera with the local body drawn, and every remote character): the 2D overlay weapon, flash and
+streak are replaced by a weapon mesh in the hand and the `fired` effect cue starts at its muzzle, along the aim.
+`actor.visual.weaponSocket` `{bone, offset, rotation, scale, weapons:[{offset,rotation}]}` places it (default bone `hand.R`;
+without a model or bone the weapon is anchored on the body). First person keeps the overlay.
+
 
 ### Optional instanced GPU crowd skinning
 
