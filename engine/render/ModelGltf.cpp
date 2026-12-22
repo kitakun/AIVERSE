@@ -17,6 +17,7 @@
 #include "Subsurface.h"
 #include "MacroNormalBake.h"
 #include "MacroSurfaceGraph.h"
+#include "graph/ShaderGraph.h"
 #include "../data/Json.h"
 
 #include <algorithm>
@@ -526,6 +527,27 @@ private:
                     std::isfinite(values[5])&&values[5]>=0&&values[5]<=1;
                 if(valid){m.shading=ShadingModel::Eye;m.eyeOptics={values[0],values[1],values[2],values[3]};m.humanProfile={values[4],values[5]};}
                 else warn("material '"+m.name+"': invalid aiverseEye extras, retaining PBR fallback");
+            }
+            // Toon shading (hook 15): extras.aiverseToon {version 1, midThreshold, shadowThreshold, falloff, mid[3]
+            // linear, shadow grey}; missing keys keep the defaults (Model.h). Other viewers see the PBR fallback.
+            if (const Json& toon=j["extras"]["aiverseToon"]; toon.isObject()) {
+                float v[4]={float(num(toon["midThreshold"],m.toonMidThreshold)),float(num(toon["shadowThreshold"],m.toonShadowThreshold)),
+                            float(num(toon["falloff"],m.toonFalloff)),float(num(toon["shadow"],m.toonShadow))};
+                float3 mid=m.toonMid;
+                if(const Json& c=toon["mid"];c.size()==3) mid={float(num(c[0],mid.x)),float(num(c[1],mid.y)),float(num(c[2],mid.z))};
+                bool valid=toon.getInt("version",0)==1&&std::isfinite(mid.x)&&std::isfinite(mid.y)&&std::isfinite(mid.z);
+                for(float x:v)valid=valid&&std::isfinite(x)&&x>=0&&x<=8;
+                valid=valid&&v[0]<=1&&v[1]<=1&&v[3]<=1;
+                if(valid){m.shading=ShadingModel::Toon;m.toonMidThreshold=v[0];m.toonShadowThreshold=v[1];m.toonFalloff=v[2];m.toonShadow=v[3];m.toonMid=mid;}
+                else warn("material '"+m.name+"': invalid aiverseToon extras, retaining PBR fallback");
+            }
+            // Embedded material Shader Graph (hook 15): extras.aiverseShaderGraph is a "material" domain graph
+            // (docs/shader-graph.md), validated like a materials.json one; an invalid graph keeps the plain material.
+            // extras.aiverseCastShadow false: a backdrop (sky sphere) that must not shadow what is inside it
+            m.castShadow=j["extras"]["aiverseCastShadow"].boolean(m.castShadow);
+            if (const Json& sg=j["extras"]["aiverseShaderGraph"]; sg.isObject()) {
+                try { m.shaderGraph=std::make_shared<const graph::Program>(graph::compile(sg,"material")); }
+                catch (const std::exception& e) { warn("material '"+m.name+"': aiverseShaderGraph rejected: "+e.what()); }
             }
             if (const Json& sg = ext["KHR_materials_pbrSpecularGlossiness"]; sg.isObject() && !j.has("pbrMetallicRoughness")) {
                 // approximation: diffuse becomes base colour, glossiness becomes 1 - roughness, dielectric

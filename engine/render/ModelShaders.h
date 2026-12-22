@@ -857,6 +857,14 @@ void main() {
         float ndvGeo = clamp(abs(dot(normalize(v_nrm), V)), 0.0, 1.0);
         col += amb * ao * sheenColor * pow(1.0 - ndvGeo, 4.0) * 0.25;
     }
+    if (m_uv1.y > 5.5 && m_uv1.y < 6.5) {
+        // TOON (hook 15): flat fills in hard bands, no specular / rim / reflections. uv1.zw = mid / shadow thresholds
+        // on N.L * shadow, light.rgb = mid colour, light.w = falloff*1000 (integer part) + shadow grey (fraction).
+        float toonFall = floor(m_light.w) / 1000.0, toonShadow = fract(m_light.w) / 0.999;
+        vec3 sunBand = toonBand(ndl * sh, m_uv1.z, m_uv1.w, m_light.rgb, vec3(toonShadow));
+        vec3 flatAmb = (sky + ground) * 0.5;   // one ambient level (sky / ground carry the interior visibility already)
+        col = base.rgb * (sun * sunBand + toonLights(v_wpos, n, m_uv1.z, m_uv1.w, toonFall, m_light.rgb) + flatAmb * ao);
+    }
     } // lit material
 #endif
     uint flashRGB = uint(max(v_lod.w - 1.0, 0.0));
@@ -1882,6 +1890,12 @@ inline const char* kModelMSLPart2 =
         col += sun * sh * sheenColor * (sheenD * sheenV * ndl * 3.14159265);
         float ndvGeo = clamp(abs(dot(normalize(in.nrm), V)), 0.0, 1.0);
         col += amb * ao * sheenColor * pow(1.0 - ndvGeo, 4.0) * 0.25;
+    }
+    if (m.uv1.y > 5.5 && m.uv1.y < 6.5) { // TOON (hook 15): same as GLSL
+        float toonFall = floor(m.light.w) / 1000.0, toonShadow = fract(m.light.w) / 0.999;
+        float3 sunBand = toonBand(ndl * sh, m.uv1.z, m.uv1.w, m.light.rgb, float3(toonShadow));
+        float3 flatAmb = (sky + ground) * 0.5;
+        col = base.rgb * (sun * sunBand + toonLights(lu, tex9, s9, in.wpos, n, m.uv1.z, m.uv1.w, toonFall, m.light.rgb) + flatAmb * ao);
     }
     } // lit material
 #endif

@@ -8,7 +8,7 @@
 namespace aiverse::net::authority {
 namespace {
 constexpr uint32_t magic=0x46505331;
-enum class Message:uint8_t { Hello=1,Input=2,Snapshot=3,SnapshotDelta=4 };
+enum class Message:uint8_t { Hello=1,Input=2,Snapshot=3,SnapshotDelta=4,ExtensionTable=5 };
 Bytes bytes(const std::string& s){return Bytes(s.begin(),s.end());}
 std::string string(const Bytes& b){return std::string(b.begin(),b.end());}
 void header(Archive& a,Message& type) {uint32_t m=magic,v=kProtocol;a(m,v,type);if(m!=magic||v!=kProtocol)a.fail();}
@@ -362,10 +362,21 @@ void Server::broadcast() {
         s.round=state.round;s.match=state.match;s.lastStanding=module().lastStandingView(simulation_,p.slot);s.race=module().raceView(simulation_,p.slot);if(auto* gear=module().gear(std::as_const(simulation_),p.slot))s.gear=*gear;
         auto nearby=[&](const auto& objects,auto& out,size_t limit){for(const auto& object:objects)if(out.size()<limit&&(object.pos-own.pos).lengthSq()<=radius*radius)out.push_back(object);};
         nearby(projectiles,s.projectiles,128);nearby(loot,s.loot,128);nearby(vehicles,s.vehicles,32);
-        {actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),p.slot,net);s.extTable=std::move(net.table);s.extRecords=std::move(net.records);}
+        {actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),p.slot,net);s.extRecords=std::move(net.records);
+         // The extension collision table goes on the reliable channel, once per change: a generated level's table (tens of
+         // thousands of bytes) does not fit the snapshot path (one delta record <= 64 KiB, one latest packet <= 128 KiB).
+         if(net.table!=p.sentExtTable){
+             std::string m;Archive a(&m);Message type=Message::ExtensionTable;header(a,type);m+=net.table;
+             p.conn->send(bytes(m));p.sentExtTable=std::move(net.table);
+         }}
         auto records=snapshotRecords(s);uint64_t full=0;for(const auto& [id,bytes]:records)full+=bytes.size()+5;
         std::string packet;Archive a(&packet);Message type=Message::SnapshotDelta;header(a,type);
-        auto delta=p.delta.encode(s.tick,std::move(records));if(delta.empty())continue;packet+=delta;
+        auto delta=p.delta.encode(s.tick,std::move(records));
+        if(delta.empty()){   // a record over the delta coder's limits: this player gets no snapshot; say so once
+            static bool warned=false;
+            if(!warned){warned=true;std::fprintf(stderr,"authority server: snapshot for slot %u is over the delta record limits and was not sent\n",unsigned(p.slot));}
+            continue;
+        }packet+=delta;
         stats_.packets++;stats_.bytes+=packet.size();stats_.fullBytes+=full;stats_.fullPackets+=p.delta.lastWasFull();
         p.conn->sendLatest(bytes(packet));
     }
@@ -386,9 +397,10 @@ void Client::updateStreaming() {
 // Hook 3: the server's extension boxes become part of the collision this client predicts against (the client's own setup run only
 // knows the setup-time boxes), and changed extension sub-records queue for the application (takeExtensionRecords).
 void Client::applyExtensions() {
-    if(!latest_.extTable.empty()&&latest_.extTable!=extTableBytes_){
+    const std::string& table=incomingExtTable_.empty()?latest_.extTable:incomingExtTable_;
+    if(!table.empty()&&table!=extTableBytes_){
         actor::ActorExtensionTable t;
-        if(actor::decodeExtensionTable(latest_.extTable,t)){actor::applyExtensionBoxes(collision_,t.boxes);extTable_=std::move(t);extTableBytes_=latest_.extTable;++extTableVersion_;}
+        if(actor::decodeExtensionTable(table,t)){actor::applyExtensionBoxes(collision_,t.boxes);extTable_=std::move(t);extTableBytes_=table;++extTableVersion_;}
     }
     for(const auto& [key,bytes]:latest_.extRecords){
         auto seen=extSeen_.find(key);
@@ -418,6 +430,11 @@ void Client::poll(uint64_t now) {
         Snapshot s;
         auto data=string(packet);bool ok=false;
         {Archive a(data);Message type{};header(a,type);
+         if(a.ok()&&type==Message::ExtensionTable&&data.size()>9){   // reliable, whenever the server's table changed
+             actor::ActorExtensionTable t;std::string table=data.substr(9);
+             if(actor::decodeExtensionTable(table,t))incomingExtTable_=std::move(table);
+             continue;
+         }
          if(a.ok()&&type==Message::SnapshotDelta&&data.size()>=9&&data.size()<=131072){auto records=delta_.decode(std::string_view(data).substr(9));ok=records&&recordsSnapshot(*records,s);}
          else ok=decodeSnapshot(packet,s);}
         if(!ok|| (ready_&&(s.tick<=latest_.tick||s.localSlot!=latest_.localSlot||s.ack<latest_.ack)))continue;

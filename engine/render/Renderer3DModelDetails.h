@@ -43,6 +43,13 @@ inline MaterialUniforms packGpuPbrMaterialU2(const Material& mt,bool linearEmiss
         // transmission quantised to 1/255, fraction = SSS max transmitted
         // world depth in [0,1) (0 keeps the artistic backlight).
         mu.light[3] = mt.shading == ShadingModel::Unlit ? mt.fixedLight.w : gpuPackThinSss(mt.thinTransmission, mt.sssThickness);
+        if (mt.shading == ShadingModel::Toon) {   // hook 15: thresholds, mid colour, falloff*1000 + shadow grey
+            auto unit = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; };
+            mu.uv1[2] = unit(mt.toonMidThreshold); mu.uv1[3] = unit(mt.toonShadowThreshold);
+            mu.light[0] = mt.toonMid.x; mu.light[1] = mt.toonMid.y; mu.light[2] = mt.toonMid.z;
+            const float fall = std::isfinite(mt.toonFalloff) ? std::clamp(mt.toonFalloff, 0.0f, 8.0f) : 1.0f;
+            mu.light[3] = std::round(fall * 1000.0f) + unit(mt.toonShadow) * 0.999f;
+        }
     return mu;
 }
 // Regular (non-ICB) draws append the VIVID layered-eye row (MU2.eyeOptics).

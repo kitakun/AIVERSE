@@ -384,7 +384,12 @@ void LightSystem::begin(const Camera& cam, float aspect) {
         minZ = std::min(minZ, g.z); maxZ = std::max(maxZ, g.z);
     }
     // margin: lights (and long spot beams) just off screen still reach into view; the soft edge stays off screen
-    extent_ = std::clamp(std::max(maxX - minX, maxZ - minZ) * 1.15f + 12.0f, 16.0f, 256.0f);
+    extent_ = std::clamp(std::max(std::max(maxX - minX, maxZ - minZ) * 1.15f + 12.0f, mapMinExtent_), 16.0f, 256.0f);
+    if (mapMinExtent_ > 0) {   // centre the minimum area on the view target, not on the (small) footprint
+        const float cx = std::clamp(cam.target.x, (minX + maxX) * 0.5f - extent_ * 0.25f, (minX + maxX) * 0.5f + extent_ * 0.25f);
+        const float cz = std::clamp(cam.target.z, (minZ + maxZ) * 0.5f - extent_ * 0.25f, (minZ + maxZ) * 0.5f + extent_ * 0.25f);
+        minX = cx - extent_ * 0.5f; maxX = cx + extent_ * 0.5f; minZ = cz - extent_ * 0.5f; maxZ = cz + extent_ * 0.5f;
+    }
     // texel snapping keeps the blobs from shimmering while the camera pans
     const float texel = extent_ / float(std::max(mapSize_, 16));
     originX_ = std::floor(((minX + maxX) * 0.5f - extent_ * 0.5f) / texel) * texel;

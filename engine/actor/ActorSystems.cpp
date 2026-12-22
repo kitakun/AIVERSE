@@ -314,6 +314,7 @@ void ActorHost::actorSystems(Simulation& sim,CharacterRef a,Input& input) {
     a.recoil=fxMax(Real{},a.recoil-Real::fromRatio(1,config_.tickRate*5));a.aiming=(input.buttons&Aim)!=0;
     if(a.downed&&now>=a.bleedUntil){damage(sim,0,a,1000);input={};return;}
     bool frozen=config_.mode=="bomb"&&(s.match.end||now<s.match.start+c.freezeTicks);
+    for(const auto& e:extensions_)if(!frozen&&e.holdsCharacter&&e.holdsCharacter(sim,a.slot))frozen=true;   // hook 18
     a.frozen=frozen;
     if(input.action!=Action::None&&(!frozen||input.action==Action::Buy))action(sim,a,input.action,input.argument);
     a.input.action=Action::None;

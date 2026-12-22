@@ -50,6 +50,11 @@
 #include "engine/platform/EngineDir.h"
 #include "engine/ui/UiLayer.h"
 #include "engine/ui/UiLua.h"
+#ifdef _WIN32
+#include <process.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <unistd.h>
+#endif
 #include <RmlUi/Core.h>
 extern "C" {
 #include <lua.h>
@@ -98,6 +103,40 @@ struct App {
     std::vector<RotatedBox> rotatedBoxes;   // map colliders with "yaw": drawn as oriented boxes (collision holds their triangles)
     bool mapHasRotatedBoxes=false;          // the map has rotated colliders (their triangle ids are never drawn as plain boxes)
     std::unordered_set<uint32_t> hiddenColliders;   // map colliders with "hidden": true: collision only, not drawn (hook 12)
+    // Hook 16: map colliders with "camera": false (thin safety floors under a level) and extension boxes a client extension
+    // names (hook 16b) are one-way for the shoulder camera: their sides do not push the boom in (no "invisible corridor"
+    // along a floor's edge), but their top still stops it, so the camera never sinks through a floor. cameraGeometry is the
+    // collision without them, cameraFloors holds only them; both are refreshed whenever the collision changes.
+    // Map "cameraCeilings" ([{min,max}]) and client extension cameraBoxes (hook 16c) add camera-only slabs to cameraFloors.
+    std::unordered_set<uint32_t> cameraIgnoredColliders;
+    std::vector<world::Bounds> mapCameraCeilings;
+    uint32_t cameraBoxesSeen=0;   // sum of the extensions' cameraBoxes versions at the last refresh
+    world::SpatialWorld cameraGeometry,cameraFloors;
+    uint32_t extensionCameraBoxesVersion() const {
+        uint32_t v=0;
+        for(const auto& e:actor::actorClientExtensions())if(e.cameraBoxes&&extensionActive(e.name))v+=e.cameraBoxes(nullptr);
+        return v;
+    }
+    void refreshCameraGeometry() {
+        cameraGeometry=geometry;cameraFloors.clear();
+        uint32_t cameraOnlyId=0x7F000000u;   // above every collision id range: camera-only slabs
+        for(const auto& b:mapCameraCeilings)cameraFloors.add({cameraOnlyId++,b});
+        std::vector<world::Bounds> extensionBoxes;
+        for(const auto& e:actor::actorClientExtensions())if(e.cameraBoxes&&extensionActive(e.name)) {
+            extensionBoxes.clear();e.cameraBoxes(&extensionBoxes);
+            for(const auto& b:extensionBoxes)cameraFloors.add({cameraOnlyId++,b});
+        }
+        cameraBoxesSeen=extensionCameraBoxesVersion();
+        std::vector<uint32_t> oneWay(cameraIgnoredColliders.begin(),cameraIgnoredColliders.end());
+        for(const auto& e:actor::actorClientExtensions())if(e.cameraIgnoresBox&&extensionActive(e.name))
+            for(const auto& [id,collider]:geometry.colliders())
+                if(id>=actor::kExtensionColliderBase&&id<actor::kExtensionColliderEnd&&geometry.isBoxCollider(id)&&e.cameraIgnoresBox(id,collider.bounds))oneWay.push_back(id);
+        for(uint32_t id:oneWay) {
+            if(!geometry.isBoxCollider(id))continue;
+            cameraFloors.add({id,geometry.colliders().at(id).bounds});
+            cameraGeometry.remove(id);
+        }
+    }
     world::SpatialWorld geometry;world::ChunkScene chunks;std::unique_ptr<world::WorldScene> streamedScene;std::string projectRoot;
     terraweave::HorizonFrameTimingBridge horizonFrameTiming; // optional, native stream QoS
     platform::ContentReader contentReader;
@@ -269,7 +308,76 @@ struct App {
         if(!document){std::fprintf(stderr,"actor client: ui/hud.rml did not load\n");return;}
         document->Show();
         projectHud=true;
+        if(std::string menu;platform::readContentFile(projectRoot+"/ui/menu.rml",menu)) {   // hook 19
+            lua_pushlightuserdata(gameUiLua,this);
+            lua_pushcclosure(gameUiLua,[](lua_State* L)->int{
+                auto* self=static_cast<App*>(lua_touserdata(L,lua_upvalueindex(1)));
+                if(const char* action=luaL_checkstring(L,1))self->menuAction=action;
+                return 0;
+            },1);
+            lua_setglobal(gameUiLua,"actor_menu");
+            menuDocument=gameUi.loadDocument("menu.rml");
+            if(!menuDocument)std::fprintf(stderr,"actor client: ui/menu.rml did not load\n");
+            else {menuDocument->SetClass("host",listen);menuDocument->Hide();}
+        }
     }
+    void setMenuOpen(bool open) {   // hook 19
+        if(!menuDocument||open==menuOpen)return;
+        menuOpen=open;
+        if(open){
+            platform::setPointerLock(false);inputAdapter.focusLost();
+            input.buttons=0;input.action=actor::Action::None;fireHeld=fireQueued=jumpQueued=aimHeld=false;
+            menuDocument->SetClass("host",listen);menuDocument->Show();menuDocument->PullToFront();
+        } else menuDocument->Hide();
+    }
+    // Starts this game again with its launch arguments (same folder, same environment), for the host's Restart.
+    bool relaunch() {
+#if defined(__EMSCRIPTEN__)
+        return false;
+#else
+        if(launchArgs.empty())return false;
+        std::error_code ec;std::filesystem::current_path(launchDir,ec);
+        std::vector<std::string> quoted;
+        for(const auto& a:launchArgs){
+#ifdef _WIN32
+            quoted.push_back(a.find_first_of(" \t\"")==std::string::npos?a:"\""+a+"\"");   // _spawnv joins argv with spaces
+#else
+            quoted.push_back(a);
+#endif
+        }
+        std::vector<char*> argv;for(auto& a:quoted)argv.push_back(a.data());argv.push_back(nullptr);
+#ifdef _WIN32
+        return _spawnv(_P_NOWAIT,launchArgs[0].c_str(),argv.data())!=-1;
+#else
+        const pid_t pid=fork();
+        if(pid==0){execv(launchArgs[0].c_str(),argv.data());_exit(127);}
+        return pid>0;
+#endif
+#endif
+    }
+    bool runMenuAction() {   // hook 19; false: the game is closing, skip the rest of the frame
+        const std::string action=std::exchange(menuAction,{});
+        if(action=="resume")setMenuOpen(false);
+        else if(action=="exit")platform::requestQuit();
+        else if(action=="restart") {
+            if(listen) {
+                // the server goes first: its ports must be free before the new game opens them
+                server.reset();
+#ifndef __EMSCRIPTEN__
+                std::destroy_at(&udp);std::construct_at(&udp);std::destroy_at(&ws);std::construct_at(&ws);lan.discovery.close();
+#endif
+                if(!relaunch())std::fprintf(stderr,"actor client: restart could not start the game again\n");
+                platform::requestQuit();
+                quitting=true;
+            } else if(client) {
+                client->disconnect();
+                setMenuOpen(false);setMenuOpen(true);
+            }
+        }
+        if(action=="exit")quitting=true;
+        return !quitting;
+    }
+    bool quitting=false;   // hook 19: Exit / Restart asked the platform to quit; frames draw nothing more
     void loadWeaponSocket() {
         const auto read=[](const Json& j,WeaponSocket& out) {
             if(!j.isObject())return;
@@ -424,10 +532,16 @@ struct App {
     platform::inputflow_config::UserProfiles userProfiles;
     ein::InputFlow projectActions;
     bool settingsOpen=false;
+    // Hook 19: the project's pause menu (ui/menu.rml, optional). Esc toggles it; its buttons call the Lua function
+    // actor_menu("resume" | "restart" | "exit"), handled at the start of the next frame. Restart: a host shuts its server
+    // down and starts the game again with the arguments it was launched with; a joined player leaves the session.
+    Rml::ElementDocument* menuDocument=nullptr;bool menuOpen=false;std::string menuAction;
+    std::vector<std::string> launchArgs;std::filesystem::path launchDir;   // argv and the working folder at launch
     std::string rebindContext, settingsError;
     std::uint64_t rebindMapping=0;
     ein::RebindPolicy rebindPolicy=ein::RebindPolicy::Swap;
     actor::Input input;
+    float aimBlend=0;   // hook 17: 0 = normal view, 1 = aim view
     bool fireHeld=false,fireQueued=false,jumpQueued=false,aimHeld=false,prone=false;uint32_t buySelection=0;
     audio::AudioEngine audio;double stepSound=0,viewTime=0;uint32_t lastReload=0;
     std::map<uint8_t,std::pair<uint32_t,uint32_t>> heardShots;
@@ -444,6 +558,7 @@ struct App {
     std::vector<int> framePresses;   // platform::Key values pressed since the last frame (ActorClientExtension::input)
     std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
     bool extensionActive(const std::string& name) const {return std::find(activeExtensions.begin(),activeExtensions.end(),name)!=activeExtensions.end();}
+    bool cinematicActive=false;   // hook 14: an extension camera played a cutscene last frame (no crosshair, neutral input)
     bool extensionHidesBox(uint32_t id,const world::Bounds& b) const {   // hook 12b: an active client extension presents this box itself
         for(const auto& e:actor::actorClientExtensions())if(e.hideBox&&extensionActive(e.name)&&e.hideBox(id,b))return true;
         return false;
@@ -623,6 +738,8 @@ struct App {
         chase=render::cameraChaseFrom(cameraBlock("chase"));
         shoulder=render::CameraShoulder::from(cameraBlock("shoulder"));
         renderer.init(device);renderer.setShadowQuality(render::ShadowQuality::Low);
+        renderer.lights.setQuality(render::LightSystem::defaultQualityFor(device,platform::isTouchDevice()));
+        renderer.lights.setMapMinExtent(128.0f);   // lamps down a corridor stay lit, not only those near the close shoulder camera   // per-pixel lamps on desktop GPUs (AIVERSE_LIGHTS overrides)
         if(!fxScene.init(device,
              [this](const std::string& p,std::string& out) {
                  return platform::readContentFile(projectRoot+"/"+p,out);
@@ -653,15 +770,20 @@ struct App {
         initProjectHud(device);   // after the language table: "@key" texts are translated while the document loads
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
-        rotatedBoxes.clear();hiddenColliders.clear();mapHasRotatedBoxes=false;
+        rotatedBoxes.clear();hiddenColliders.clear();cameraIgnoredColliders.clear();mapHasRotatedBoxes=false;
         // "hidden": true (hook 12): collision only, never drawn by the game view (art comes from models; the editor still shows it).
         for(const auto& b:map["colliders"].items()) {
             const bool hidden=b.getBool("hidden",false);
+            if(!b.getBool("camera",true))cameraIgnoredColliders.insert(uint32_t(b.getInt("id",0)));
             if(b.has("yaw")) {
                 mapHasRotatedBoxes=true;
                 if(!hidden)rotatedBoxes.push_back({world::worldVector(b["center"],100000_fx),world::worldVector(b["half"],100000_fx),b["yaw"].fx()});
             } else if(hidden)hiddenColliders.insert(uint32_t(b.getInt("id",0)));
         }
+        mapCameraCeilings.clear();
+        for(const auto& b:map["cameraCeilings"].items())
+            mapCameraCeilings.push_back({world::worldVector(b["min"],100000_fx),world::worldVector(b["max"],100000_fx)});
+        refreshCameraGeometry();
         if(map["world"].getBool("async"))streamedScene=std::make_unique<world::WorldScene>(map["world"],contentReader);
         else chunks.configure(map["world"]);
         audio::AudioConfig ac;
@@ -1127,6 +1249,10 @@ struct App {
             fireHeld=fireQueued=jumpQueued=aimHeld=false;
             return;
         }
+        if(menuDocument) {   // hook 19: Esc toggles the pause menu, which then owns mouse and keyboard
+            if(e.type==E::KeyDown&&e.key==K::Escape&&!e.repeat){setMenuOpen(!menuOpen);return;}
+            if(menuOpen){gameUi.handleEvent(e);return;}
+        }
         if(e.type==E::KeyDown&&e.key==K::Escape){
             platform::setPointerLock(false);inputAdapter.focusLost();
             input.buttons=0;input.action=actor::Action::None;
@@ -1201,6 +1327,7 @@ struct App {
 #endif
     void frame(gfx::Device& device,double dt, std::optional<unsigned> fixedSteps = {}) {
         const auto frameStarted=terraweave::HorizonFrameTimingBridge::Clock::now();
+        if((!menuAction.empty()&&!runMenuAction())||quitting)return;   // hook 19
         // Shader variants invalidated by quality/instance changes belong
         // to the host Device and retire only after real GPU completion.
         if(renderer.pendingProgramRetirements()!=0)
@@ -1219,7 +1346,7 @@ struct App {
         }
 #endif
         client->updateStreaming();client->poll(now);if(server)server->poll(now);
-        const bool playing=platform::pointerLocked() && !settingsOpen;
+        const bool playing=platform::pointerLocked() && !settingsOpen && !menuOpen;
         if(settingsOpen) {
             platform::pollGamepads();
             if(rebindMapping){
@@ -1312,6 +1439,7 @@ struct App {
                 if(held("Grapple"))input.buttons|=actor::Grapple;
                 if(held("Glide"))input.buttons|=actor::Glide;
             }
+            if(cinematicActive){input.forward=0;input.right=0;input.buttons&=uint32_t(actor::WeaponMask);}   // hook 14: a cutscene plays
             // Testing (screenshots): AIVERSE_FPS_WATCH=1 turns the view to the nearest living remote character.
             static const bool watchRemote=std::getenv("AIVERSE_FPS_WATCH")!=nullptr;
             if(watchRemote) {
@@ -1368,7 +1496,7 @@ struct App {
         gui.newFrame(dt);
         auto actor=client->predicted();viewTime+=dt;
         // Actor extensions: the server's collision changes reach the drawn / line-of-sight geometry too, and the extensions' records are delivered.
-        if(client->extensionTableVersion()!=extensionTableSeen){extensionTableSeen=client->extensionTableVersion();actor::applyExtensionBoxes(geometry,client->extensionTable().boxes);std::fprintf(stderr,"[actor client] extension collision table #%u at tick %u: %zu boxes, %zu nav regions\n",extensionTableSeen,client->snapshot().tick,client->extensionTable().boxes.size(),client->extensionTable().nav.size());}
+        if(client->extensionTableVersion()!=extensionTableSeen){extensionTableSeen=client->extensionTableVersion();actor::applyExtensionBoxes(geometry,client->extensionTable().boxes);refreshCameraGeometry();std::fprintf(stderr,"[actor client] extension collision table #%u at tick %u: %zu boxes, %zu nav regions\n",extensionTableSeen,client->snapshot().tick,client->extensionTable().boxes.size(),client->extensionTable().nav.size());}
         for(const auto& record:client->takeExtensionRecords())
             for(const auto& e:actor::actorClientExtensions())if(e.name==record.extension&&e.onRecord)
                 e.onRecord(record.id,{reinterpret_cast<const uint8_t*>(record.bytes.data()),record.bytes.size()},record.tick);
@@ -1422,6 +1550,7 @@ struct App {
         bool showLocalBody=false;
         if(actor.life!=shoulderLife || actor.vehicle || actor.health<=0)shoulder.reset();
         shoulderLife=actor.life;
+        if(shoulder.enabled && extensionCameraBoxesVersion()!=cameraBoxesSeen)refreshCameraGeometry();   // hook 16c
         if(shoulder.enabled && !actor.vehicle && actor.health>0) {
             namespace boom=lib::gameplay::camera;
             const auto translation=Vec3{}-world::relativeTo(Vec3{},origin,32);
@@ -1430,8 +1559,12 @@ struct App {
                 const Vec3 p{fixed(start.x),fixed(start.y),fixed(start.z)};
                 const Vec3 d{fixed(direction.x*distance),fixed(direction.y*distance),fixed(direction.z*distance)};
                 const auto r=fixed(radius);
-                const auto hit=geometry.cast(translation+p,d,{r,r,r});
-                return hit.hit?distance*float(hit.fraction.toDouble()):distance;
+                const auto hit=cameraGeometry.cast(translation+p,d,{r,r,r});
+                float reach=hit.hit?distance*float(hit.fraction.toDouble()):distance;
+                // hook 16: floor / ceiling slabs stop the boom only on their top and bottom faces, never on their sides
+                const auto floor=cameraFloors.cast(translation+p,d,{r,r,r});
+                if(floor.hit&&(floor.normal.y>Real::fromRatio(1,2)||floor.normal.y<Real::fromRatio(-1,2)))reach=std::min(reach,distance*float(floor.fraction.toDouble()));
+                return reach;
             };
             const auto standingHeight=shoulder.profile.height;
             shoulder.profile.height=std::min(standingHeight,float((eye.y-actor.pos.y).toDouble()));
@@ -1497,11 +1630,20 @@ struct App {
             if(rideBefore){auto from=visual(world::relativeTo(rideBefore->pos,origin,32));at=from+(at-from)*interpolation;yaw=render::lerpTurns(float(rideBefore->yaw.toDouble()),yaw,interpolation);}
             cam=render::chaseCamera(at,yaw,chase);localEye=cam.eye();
         }
+        bool cinematicNow=false;   // hook 14: an extension plays a cutscene this frame
         for(const auto& e:actor::actorClientExtensions())if(e.camera&&extensionActive(e.name)) {
             actor::ClientCameraContext cc;cc.dt=float(dt);cc.tick=client->snapshot().tick;cc.slot=actor.slot;cc.origin=origin;cc.observer=actor.pos;cc.camera=cam;cc.lens=look.settings;
-            if(e.camera(cc)){cam=cc.camera;localEye=cam.eye();}
+            if(e.camera(cc)){cam=cc.camera;localEye=cam.eye();cinematicNow=cinematicNow||cc.cinematic;}
         }
-        if(aimHeld)cam.fovY=(weapon.range>=700_fx||(actor.attachments[actor.weaponIndex]&1))?0.28f:0.65f;
+        cinematicActive=cinematicNow;
+        {   // hook 17: the aim view (Aim held) blends in and out over 150 ms with a cubic ease instead of snapping
+            constexpr float kAimBlendSeconds=0.15f;
+            aimBlend=std::clamp(aimBlend+(aimHeld?1.f:-1.f)*float(dt)/kAimBlendSeconds,0.f,1.f);
+            if(cinematicActive)aimBlend=0;
+            const float aimFov=(weapon.range>=700_fx||(actor.attachments[actor.weaponIndex]&1))?0.28f:0.65f;
+            const float t=aimBlend,eased=t<0.5f?4*t*t*t:1-std::pow(-2*t+2,3.f)/2;
+            if(eased>0)cam.fovY+=(aimFov-cam.fovY)*eased;
+        }
         audio::ListenerPose listener;auto globalEye=visual(eye);listener.pos[0]=globalEye.x;listener.pos[1]=globalEye.y;listener.pos[2]=globalEye.z;auto forward=render::normalize(cam.target-cam.eye());listener.forward[0]=forward.x;listener.forward[1]=forward.y;listener.forward[2]=forward.z;audio.setListener(listener);
         if(fxOriginReady && fxScene.enabled()) {
             // FPS-specific visual cue ID 1: local weapon fired; opt-in only.
@@ -1733,7 +1875,7 @@ struct App {
         }
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
         for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
-            actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;
+            actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;dc.lighting=&renderer.lighting;
             uint64_t extensionModelId=0x45580000ull;
             dc.placeModel=[&](const actor::ClientModelPlacement& placement){
                 const render::Model* model=extensionModel(device,placement.path);
@@ -1742,6 +1884,7 @@ struct App {
                 packet.id=++extensionModelId;packet.generation=1;
                 packet.draw.model=model;
                 packet.draw.world=render::mat4::trs(visual(world::relativeTo(placement.position,origin,32)),placement.rotation,placement.scale);
+                packet.draw.outline=placement.outline;
                 worldPackets.add(std::move(packet));
             };
             dc.placeLight=[&](const actor::ClientLight& light){
@@ -1764,9 +1907,11 @@ struct App {
         if(fxOriginReady) fxScene.render(renderer.lighting,renderer.viewProj(),cam,&renderer);
         const bool armed=(actor.owned&(1u<<actor.weaponIndex))!=0;   // false: fists (rules.actor.startWeapons, hook 10)
         std::vector<std::string> extensionLines;
+        Json extensionValues=Json::object();   // hook 13b: state.ext of the HUD's on_hud_update
         for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {
             actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;
             hc.line=[&extensionLines](const std::string& line){extensionLines.push_back(line);};
+            hc.value=[&extensionValues](const std::string& key,double v){extensionValues.set(key,Json::number(std::isfinite(v)?v:0.0,4));};
             e.hud(hc);
         }
         if(projectHud) {   // hook 13: the data model of the project's ui/hud.rml
@@ -1794,6 +1939,7 @@ struct App {
                     state.set("current",Json::number(int64_t(hud.armed?int(actor.weaponIndex):-1)));
                     state.set("selected",Json::number(int64_t(actor.weaponIndex)));   // the chosen slot even when it is empty (fists)
                     state.set("slots",std::move(slots));
+                    state.set("ext",std::move(extensionValues));
                     lua_pushnumber(gameUiLua,lua_Number(dt));ui::luaPushJson(gameUiLua,state);
                     if(lua_pcall(gameUiLua,2,0,0)!=LUA_OK){
                         std::fprintf(stderr,"actor client: ui/hud.rml on_hud_update: %s (HUD Lua disabled)\n",lua_tostring(gameUiLua,-1));
@@ -1858,7 +2004,7 @@ struct App {
         }   // !projectHud||debugHud
         drawInputSettings();
         auto* draw=ImGui::GetForegroundDrawList();float x=platform::windowWidth()/2,y=platform::windowHeight()/2;
-        if(!ride){   // no crosshair and no weapon while racing at the wheel
+        if(!ride&&!cinematicActive){   // no crosshair and no weapon while racing at the wheel or in a cutscene (hook 14)
         draw->AddLine({x-5,y},{x+5,y},IM_COL32_WHITE,1.5f);draw->AddLine({x,y-5},{x,y+5},IM_COL32_WHITE,1.5f);
         if(hitFlash>0) {
             for(float sign:{-1.f,1.f}){draw->AddLine({x+sign*8,y+8},{x+sign*14,y+14},IM_COL32(255,100,60,255),2);draw->AddLine({x+sign*8,y-8},{x+sign*14,y-14},IM_COL32(255,100,60,255),2);}
@@ -2019,6 +2165,8 @@ std::unique_ptr<client::HostedActorClient> client::HostedActorClient::open(gfx::
 int actorClientMain(int argc,char** argv) {
     try {
         App app;auto engineRoot=platform::resolveEngineDir(AIVERSE_SOURCE_DIR,argv[0]);
+        app.launchDir=std::filesystem::current_path();
+        for(int i=0;i<argc;++i)app.launchArgs.push_back(i==0?std::filesystem::absolute(argv[0]).string():std::string(argv[i]));   // hook 19 restart
         size_t mapIndex=0;bool lanMode=false;
         std::string graphics;   // --gfx vulkan|gl (GraphicsSettings.h; AIVERSE_GFX wins)
         std::string sessionTokenFile;std::string project=aiverse::platform::templatesDir(engineRoot)+"/fps_training",connect;

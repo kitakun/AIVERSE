@@ -84,7 +84,7 @@ public:
     const Model* source(const gfx::Device* device=nullptr) const noexcept;
 };
 
-enum class ShadingModel : uint8_t { Pbr, Unlit, Skin, Eye, Hair, Cloth };   // VIVID: 2..5 (U2 uv1.y)
+enum class ShadingModel : uint8_t { Pbr, Unlit, Skin, Eye, Hair, Cloth, Toon };   // VIVID: 2..5, Toon 6 (U2 uv1.y)
 // Where the team (player) colour goes:
 //   Tint        whole material multiplied by the team colour (procedural shapes, simple models)
 //   Mask        team mask texture, red channel 1 = team colour
@@ -138,6 +138,11 @@ struct Material {
     // Skin: scattering/wetness; Eye: corneal IOR/tear film;
     // Hair: anisotropy/specular width.
     float2 humanProfile{0, 0};
+    // Toon shading (hook 15, shading == Toon): every light picks a hard band from N.L * shadow (sun) or
+    // N.L * attenuation^falloff (point / spot): above midThreshold lit (white), above shadowThreshold toonMid,
+    // else toonShadow (grey; 0 for point lights). Defaults: Unity SpaceDudes "Custom Toon" (Mat_Ship1_tooned).
+    float toonMidThreshold = 0.43f, toonShadowThreshold = 0.02f, toonFalloff = 0.294f, toonShadow = 0.0f;
+    float3 toonMid{0.509434f, 0.509434f, 0.509434f};   // linear
     // Optional layered eye: UV centre, iris radius, refractive depth in UV units.
     // z == 0 preserves legacy Eye shading. Only the colour pass uses parallax.
     float4 eyeOptics{0, 0, 0, 0};

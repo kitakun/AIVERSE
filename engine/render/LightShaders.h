@@ -457,6 +457,38 @@ namespace aiverse::render::shaders {
     "    }\n" \
     "    if (dot(dir, dir) > 1e-12) keyL = normalize(dir);\n" \
     "    return sum;\n" \
+    "}\n" \
+    "/* TOON shading model (hook 15): the sun picks a hard band from N.L (toonBand). Point / spot lights are summed */\n" \
+    "/* first (N.L * attenuation^falloff per light, the light map's pools) and the total goes through one stepped ramp */\n" \
+    "/* (toonRamp: quarter steps, nothing under shT), so overlapping lamps and near / far lamps share the same visible */\n" \
+    "/* steps. Static light grids are not ramped per light: their dominant key light stands for all of them. */\n" \
+    "vec3 toonBand(float t, float midT, float shT, vec3 midC, vec3 shC) { return t <= shT ? shC : (t <= midT ? midC : vec3(1.0)); }\n" \
+    "float toonRamp(float t, float shT) { return t <= shT ? 0.0 : min(ceil(t * 4.0) * 0.25, 1.5); }\n" \
+    "/* the light map has no direction: tops get it all, sides 3/4, undersides (ceilings at the lamps) nothing */\n" \
+    "float toonMapFacing(vec3 n) { return n.y >= 0.0 ? 0.75 + 0.25 * n.y : 0.75 * (1.0 + n.y); }\n" \
+    "vec3 toonLights(vec3 wpos, vec3 n, float midT, float shT, float falloff, vec3 midC) {\n" \
+    "    if (useStaticLightGrid()) { vec3 Lk; vec3 Ck = keyLight(wpos, n, Lk); return Ck * toonBand(max(dot(n, Lk), 0.0), midT, shT, midC, vec3(0.0)); }\n" \
+    "    vec3 c = vec3(0.0);\n" \
+    "    int cnt = l_map.w > 0.5 ? 0 : int(l_info.x);   /* the light map below holds every light, per-pixel ones too */\n" \
+    "    for (int i = 0; i < 8; ++i) {\n" \
+    "        if (i >= cnt) break;\n" \
+    "        vec3 d = l_pos[i].xyz - wpos;\n" \
+    "        float d2 = dot(d, d);\n" \
+    "        float a = clamp(1.0 - d2 / (l_pos[i].w * l_pos[i].w), 0.0, 1.0);\n" \
+    "        vec3 L = d * inversesqrt(max(d2, 1e-6));\n" \
+    "        if (l_spot[i].w > -1.5) { float sp = smoothstep(l_spot[i].w, l_col[i].w, dot(-L, l_spot[i].xyz)); a *= sp * sp; }\n" \
+    "        if (a <= 0.0) continue;\n" \
+    "        c += l_col[i].rgb * (max(dot(n, L), 0.0) * pow(a, falloff));\n" \
+    "    }\n" \
+    "    if (l_map.w > 0.5) { /* the light map holds every light (the per-pixel loop is skipped while it is on) */\n" \
+    "        vec2 uv = (wpos.xz - l_map.xy) * l_map.z; vec2 e = min(uv, 1.0 - uv);\n" \
+    "        float fade = clamp(min(e.x, e.y) * 7.0, 0.0, 1.0);\n" \
+    "        if (l_info.z > 0.5) uv.y = 1.0 - uv.y;\n" \
+    "        vec3 m = texture(" TEX ", uv).rgb * (l_info.y * fade);\n" \
+    "        c += m * toonMapFacing(n);\n" \
+    "    }\n" \
+    "    float lum = max(max(c.r, c.g), c.b);\n" \
+    "    return lum > 1e-4 ? (c / lum) * toonRamp(lum, shT) : vec3(0.0);\n" \
     "}\n"
 
 #define AIVERSE_GLSL_LIGHTS AIVERSE_GLSL_LIGHTS_AT("U2", "tex1")
@@ -877,6 +909,34 @@ namespace aiverse::render::shaders {
     "    }\n" \
     "    if (dot(dir, dir) > 1e-12) keyL = normalize(dir);\n" \
     "    return sum;\n" \
+    "}\n" \
+    "/* TOON shading model (hook 15): same as the GLSL toonBand / toonLights. */\n" \
+    "static float3 toonBand(float t, float midT, float shT, float3 midC, float3 shC) { return t <= shT ? shC : (t <= midT ? midC : float3(1.0)); }\n" \
+    "static float toonRamp(float t, float shT) { return t <= shT ? 0.0 : min(ceil(t * 4.0) * 0.25, 1.5); }\n" \
+    "static float toonMapFacing(float3 n) { return n.y >= 0.0 ? 0.75 + 0.25 * n.y : 0.75 * (1.0 + n.y); }\n" \
+    "static float3 toonLights(constant LightU& l, texture2d<float> lm, sampler ls, float3 wpos, float3 n, float midT, float shT, float falloff, float3 midC) {\n" \
+    "    if (l.gridSize.x > 0.0) { float3 Lk; float3 Ck = keyLight(l, lm, wpos, n, Lk); return Ck * toonBand(max(dot(n, Lk), 0.0), midT, shT, midC, float3(0.0)); }\n" \
+    "    float3 c = float3(0.0);\n" \
+    "    int cnt = l.map.w > 0.5 ? 0 : int(l.info.x);\n" \
+    "    for (int i = 0; i < 8; ++i) {\n" \
+    "        if (i >= cnt) break;\n" \
+    "        float3 d = l.pos[i].xyz - wpos;\n" \
+    "        float d2 = dot(d, d);\n" \
+    "        float a = clamp(1.0 - d2 / (l.pos[i].w * l.pos[i].w), 0.0, 1.0);\n" \
+    "        float3 L = d * rsqrt(max(d2, 1e-6));\n" \
+    "        if (l.spot[i].w > -1.5) { float sp = smoothstep(l.spot[i].w, l.col[i].w, dot(-L, l.spot[i].xyz)); a *= sp * sp; }\n" \
+    "        if (a <= 0.0) continue;\n" \
+    "        c += l.col[i].rgb * (max(dot(n, L), 0.0) * pow(a, falloff));\n" \
+    "    }\n" \
+    "    if (l.map.w > 0.5) {\n" \
+    "        float2 uv = (wpos.xz - l.map.xy) * l.map.z; float2 e = min(uv, 1.0 - uv);\n" \
+    "        float fade = clamp(min(e.x, e.y) * 7.0, 0.0, 1.0);\n" \
+    "        if (l.info.z > 0.5) uv.y = 1.0 - uv.y;\n" \
+    "        float3 m = lm.sample(ls, uv).rgb * (l.info.y * fade);\n" \
+    "        c += m * toonMapFacing(n);\n" \
+    "    }\n" \
+    "    float lum = max(max(c.r, c.g), c.b);\n" \
+    "    return lum > 1e-4 ? (c / lum) * toonRamp(lum, shT) : float3(0.0);\n" \
     "}\n")
 
 // Planar water reflection (lit shader only; REFL = reflection texture rendered mirrored and flipped

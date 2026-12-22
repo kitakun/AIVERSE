@@ -31,6 +31,7 @@
 #include <string_view>
 #include <tuple>
 #include <vector>
+namespace aiverse::render { struct Lighting; }
 namespace aiverse::actor {
 // Positions are world fixed-point (Vec3); the renderer draws relative to `origin` (a 32 m cell) so large worlds stay precise.
 // A static model drawn by the client (hook 11): `path` is project relative (glTF / GLB), loaded and uploaded on first use and kept
@@ -40,6 +41,7 @@ struct ClientModelPlacement {
     Vec3 position{};
     render::quat rotation{};
     render::float3 scale{1,1,1};
+    render::float4 outline{0,0,0,0};   // hook 15: ink outline, rgb (linear) + width in world units; w = 0: none
 };
 // A light for this frame (hook 11). A spot has coneDegrees > 0 and shines along `direction`.
 struct ClientLight {
@@ -58,6 +60,9 @@ struct ClientDrawContext {
     // Hook 11: static models and lights, re-submitted every frame (nothing is retained between frames except the loaded model).
     std::function<void(const ClientModelPlacement&)> placeModel;
     std::function<void(const ClientLight&)> placeLight;
+    // Hook 15c: the frame's scene lighting (fog, sun, sky / ground ambient), staged before the frame renders; an extension
+    // may change it every frame (e.g. no fog in space). Null in hosts without a renderer. Include engine/render/Renderer3D.h.
+    render::Lighting* lighting=nullptr;
     void model(const ClientModelPlacement& placement) const {if(placeModel)placeModel(placement);}
     void light(const ClientLight& l) const {if(placeLight)placeLight(l);}
     void bounds(const world::Bounds& b,render::float4 color) const {
@@ -71,6 +76,10 @@ struct ClientCameraContext {
     Vec3 observer{};
     render::Camera camera;                // this frame's camera (render-origin relative); edit it and return true
     render::CameraLookSettings lens;      // the project's lens (fov, near, far)
+    // Hook 14 (cutscenes): set with a changed camera (return true) to play a cinematic this frame. The client then hides the
+    // crosshair and sends neutral movement / fire input (weapon selection and extension commands still go through) until a
+    // frame without it. Client side only: the server still accepts input, so the simulation must not rely on it.
+    bool cinematic=false;
     render::float3 local(Vec3 p) const {auto v=world::relativeTo(p,origin,32);return {float(v.x.toDouble()),float(v.y.toDouble()),float(v.z.toDouble())};}
     // Puts the camera at `eye` looking at `target` (both render-origin relative, see local()), with the project's lens.
     void lookFrom(render::float3 eye,render::float3 target) {
@@ -87,6 +96,10 @@ struct ClientHudContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;
     Vec3 observer{};
     std::function<void(const std::string&)> line;   // one HUD text line
+    // Hook 13b: a named number for the project HUD's Lua (`state.ext[key]` in on_hud_update, see hook 13); the last value of a
+    // key in a frame wins. Without a project HUD the values are dropped.
+    std::function<void(const std::string& key,double value)> value;
+    void set(const std::string& key,double v) const {if(value)value(key,v);}
 };
 struct ClientInputContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;
@@ -112,6 +125,14 @@ struct ActorClientExtension {
     std::function<void(ClientHudContext&)> hud;
     std::function<void(ClientInputContext&)> input;
     std::function<bool(uint32_t id,const world::Bounds& bounds)> hideBox;   // hook 12b, see above
+    // Hook 16b: true = this extension box is one-way for the shoulder camera, like a map collider with "camera": false: its
+    // sides do not push the boom in, its top face still stops it. Characters collide with it as usual. Asked again whenever
+    // the extension collision table changes.
+    std::function<bool(uint32_t id,const world::Bounds& bounds)> cameraIgnoresBox;
+    // Hook 16c: camera-only slabs (ceilings the collision does not have): the shoulder boom stops on their top and bottom
+    // faces, characters never touch them. Called every frame with null: return a version that changes whenever the set
+    // changes; the client then calls again with a vector to fill (the extension's whole set, replacing the last one).
+    std::function<uint32_t(std::vector<world::Bounds>* out)> cameraBoxes;
     // LAN mode (hook 8). lanLabel is asked about once a second while this client hosts; the string is advertised on the LAN
     // (empty = stop advertising, nobody can find this host). lanAccepts decides whether a host's label is worth joining.
     // Leave both empty for the engine defaults: the label "open", and a label is accepted when it is exactly "open".

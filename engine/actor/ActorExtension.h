@@ -155,6 +155,11 @@ struct ActorExtension {
     // writes are not declared for this stage): read the extension's World state, ctx.rng() is allowed, change behaviour-tree state in `tick`.
     // Not called for race bots or humans. When it returns false / inactive, bytes and behaviour are those of the unextended host.
     std::function<bool(ActorExtensionContext&,uint8_t slot,BotGoal& out)> botGoal;
+    // Hook 18: hold a character in place (a cutscene, a teleport in progress). Asked per living character every tick in the actor
+    // system, before its input is applied; true from any active extension freezes it for this tick exactly like a bomb-mode
+    // freeze: no movement, no stance change, no firing, only Prone survives. Read-only: decide from the extension's World state.
+    // Empty or false everywhere: bytes and behaviour are those of the unextended host.
+    std::function<bool(const Simulation&,uint8_t slot)> holdsCharacter;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.

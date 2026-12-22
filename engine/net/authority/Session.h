@@ -70,7 +70,7 @@ public:
     uint64_t rejected()const{return rejected_;}
     const SnapshotStats& snapshotStats()const{return stats_;}
 private:
-    struct Peer { uint8_t slot=0;std::unique_ptr<Conn> conn;std::deque<actor::Input> inputs;uint32_t lastReceived=0;bool ready=false;uint64_t born=0;lib::delta::DeltaSender delta; };
+    struct Peer { uint8_t slot=0;std::unique_ptr<Conn> conn;std::deque<actor::Input> inputs;uint32_t lastReceived=0;bool ready=false;uint64_t born=0;lib::delta::DeltaSender delta;std::string sentExtTable; };
     Simulation simulation_;
     uint64_t content_=0,rejected_=0;
     SnapshotStats stats_;
@@ -105,6 +105,7 @@ public:
     const std::map<uint32_t,std::string>& extensionRecords()const{return extSeen_;}   // latest bytes per (extension index << 16 | id)
     bool ready()const{return ready_;}
     bool connected()const{return conn_->state()!=ConnState::Closed;}
+    void disconnect(){conn_->close();}   // leave the session (pause menu, hook 19); connected() turns false
     uint32_t nextSequence()const{return sequence_+1;}
     size_t pending()const{return pending_.size();}
 private:
@@ -121,7 +122,7 @@ private:
     uint64_t content_=0;
     lib::delta::DeltaReceiver delta_;
     std::unique_ptr<world::CollisionStream> streamedCollision_;
-    std::vector<std::string> extNames_;actor::ActorExtensionTable extTable_;std::string extTableBytes_;uint32_t extTableVersion_=0;
+    std::vector<std::string> extNames_;actor::ActorExtensionTable extTable_;std::string extTableBytes_,incomingExtTable_;uint32_t extTableVersion_=0;   // incoming: the last ExtensionTable message
     std::map<uint32_t,std::string> extSeen_;std::vector<ExtensionRecord> extInbox_;
     void applyExtensions();
     void predict(const actor::Input&);

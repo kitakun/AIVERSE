@@ -130,6 +130,10 @@ public:
     bool init(gfx::Device& dev);
     void shutdown();
     void setQuality(LightQuality q);
+    // The light map covers at least this many metres around the view target (0: only the camera's ground footprint).
+    // A close third-person camera has a tiny footprint, so lamps further than ~10 m fell off the map; the actor client
+    // asks for 128 m.
+    void setMapMinExtent(float metres) { mapMinExtent_ = std::clamp(metres, 0.0f, 256.0f); }
     LightQuality quality() const { return quality_; }
     static LightQuality defaultQualityFor(const gfx::Device& dev, bool mobile);
     // Opt-in HDR replacement (High, or Medium with Mobile GI) for dynamic point-light map/detail; immutable sources only.
@@ -307,6 +311,7 @@ private:
     IndirectQuality indirectQuality_=IndirectQuality::High;
     float3 pointScale_{1,1,1}, sunScale_{}, skyScale_{};
     float originX_ = 0, originZ_ = 0, extent_ = 64;   // wanted this frame
+    float mapMinExtent_ = 0;
     float mapX_ = 0, mapZ_ = 0, mapExtent_ = 64;      // what the map texture holds
     float3 focus_, camRight_{1, 0, 0}, camUp_{0, 1, 0};
     std::vector<PointLight> lights_;
