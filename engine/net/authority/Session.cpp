@@ -23,6 +23,7 @@ bool validCharacter(const actor::CharacterSnapshot& a) {
 }
 uint64_t contentId(const Json& rules,const Json& map){Hasher h;h.str(rules.dump(-1));h.str(map.dump(-1));if(map["world"].getBool("async"))h.str("world-stream-v1");
     if(rules.has("locomotion") || rules["actor"].has("locomotion"))h.str("traversal-pose-v1");
+    if(!actor::actorExtensionsFor(rules,map).empty())h.str("extension-records-v1");   // extension maps speak record kinds 7 / 8: a peer without them is refused at hello
     return h.value();}
 Bytes encodeSnapshot(const Snapshot& snapshot) {
     std::string s;Archive a(&s);Message type=Message::Snapshot;header(a,type);
@@ -72,7 +73,7 @@ bool decodeSnapshot(const Bytes& b,Snapshot& out) {
 }
 namespace {
 // kLocomotion: the receiver's own locomotion bytes, present only with rules `locomotion` (no bytes otherwise).
-constexpr uint32_t kGlobals=0,kActor=1u<<28,kProjectile=2u<<28,kLoot=3u<<28,kVehicle=4u<<28,kLocomotion=5u<<28,kTraversal=6u<<28,kIdMask=(1u<<28)-1;
+constexpr uint32_t kGlobals=0,kActor=1u<<28,kProjectile=2u<<28,kLoot=3u<<28,kVehicle=4u<<28,kLocomotion=5u<<28,kTraversal=6u<<28,kExtTable=7u<<28,kExtRecord=8u<<28,kIdMask=(1u<<28)-1;
 template<class T> std::string record(T value){std::string out;Archive a(&out);a(value);return out;}
 }
 lib::delta::RecordSet snapshotRecords(const Snapshot& snapshot) {
@@ -85,16 +86,23 @@ lib::delta::RecordSet snapshotRecords(const Snapshot& snapshot) {
     for(uint32_t slot=1;slot<c.traversal.size();++slot)
         if(c.traversal[slot]!=TraversalPose::None)r[kTraversal|slot]=record(c.traversal[slot]);
     if(!c.locomotion.empty())r[kLocomotion]=c.locomotion;
+    if(!c.extTable.empty())r[kExtTable]=c.extTable;   // kinds 7 / 8: only with an active actor extension
+    for(const auto& [key,bytes]:c.extRecords)r[kExtRecord|key]=bytes;
     return r;
 }
 bool recordsSnapshot(const lib::delta::RecordSet& records,Snapshot& out) {
     // Rebuild the classic packet and reuse its validation so both paths accept exactly the same snapshots.
-    Snapshot v;std::string locomotion;auto g=records.find(kGlobals);if(g==records.end())return false;
+    Snapshot v;std::string locomotion,extTable;std::map<uint32_t,std::string> extRecords;auto g=records.find(kGlobals);if(g==records.end())return false;
     {Archive a(g->second);a(v.tick,v.ack,v.localSlot,v.winner,v.match,v.round,v.lastStanding,v.gear,v.race);if(!a.ok()||a.remaining())return false;}
     for(const auto& [id,bytes]:records){
         if(id==kGlobals)continue;
         if(id==kLocomotion){actor::LocomotionBody l;Archive check(bytes);actor::io(check,l);if(!check.ok()||check.remaining()||!actor::valid(l))return false;locomotion=bytes;continue;}
         Archive a(bytes);auto kind=id&~kIdMask;
+        if(kind==kExtTable){actor::ActorExtensionTable t;if(id!=kExtTable||!actor::decodeExtensionTable(bytes,t))return false;extTable=bytes;continue;}
+        if(kind==kExtRecord){
+            if(bytes.size()<1||bytes.size()>actor::kExtensionRecordMax+1||uint8_t(bytes[0])!=actor::kExtensionRecordVersion||(id&kIdMask)>>16>=4096)return false;
+            extRecords[id&kIdMask]=bytes;continue;
+        }
         if(kind==kTraversal) {
             const auto slot=id&kIdMask;
             if(!slot || slot>=v.traversal.size())return false;
@@ -109,7 +117,7 @@ bool recordsSnapshot(const lib::delta::RecordSet& records,Snapshot& out) {
         if(!a.ok()||a.remaining())return false;
     }
     if(!decodeSnapshot(encodeSnapshot(v),out))return false;
-    out.locomotion=std::move(locomotion);return true;
+    out.locomotion=std::move(locomotion);out.extTable=std::move(extTable);out.extRecords=std::move(extRecords);return true;
 }
 Server::Server(const Json& rules,const Json& map,uint64_t seed,world::AssetReader reader):
     simulation_({seed,actor::readConfig(rules).tickRate,0,false},std::make_unique<game::GameCore>()),content_(contentId(rules,map)) {
@@ -354,6 +362,7 @@ void Server::broadcast() {
         s.round=state.round;s.match=state.match;s.lastStanding=module().lastStandingView(simulation_,p.slot);s.race=module().raceView(simulation_,p.slot);if(auto* gear=module().gear(std::as_const(simulation_),p.slot))s.gear=*gear;
         auto nearby=[&](const auto& objects,auto& out,size_t limit){for(const auto& object:objects)if(out.size()<limit&&(object.pos-own.pos).lengthSq()<=radius*radius)out.push_back(object);};
         nearby(projectiles,s.projectiles,128);nearby(loot,s.loot,128);nearby(vehicles,s.vehicles,32);
+        {actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),p.slot,net);s.extTable=std::move(net.table);s.extRecords=std::move(net.records);}
         auto records=snapshotRecords(s);uint64_t full=0;for(const auto& [id,bytes]:records)full+=bytes.size()+5;
         std::string packet;Archive a(&packet);Message type=Message::SnapshotDelta;header(a,type);
         auto delta=p.delta.encode(s.tick,std::move(records));if(delta.empty())continue;packet+=delta;
@@ -364,7 +373,7 @@ void Server::broadcast() {
 Client::Client(const Json& rules,const Json& map,std::unique_ptr<Conn> conn,world::AssetReader reader):config_(actor::readConfig(rules)),conn_(std::move(conn)),content_(contentId(rules,map)) {
     Simulation local({1,config_.tickRate,0},std::make_unique<game::GameCore>());local.setup(rules,map);
     collision_=actor::host(local).collision();
-    locomotionMap_=actor::host(local).locomotionMap();
+    locomotionMap_=actor::host(local).locomotionMap();extNames_=actor::host(local).extensionNames();
     if(map["world"].getBool("async")){if(!reader)throw JsonError("world: client content reader required");streamedCollision_=std::make_unique<world::CollisionStream>(map["world"],std::move(reader),collision_);predicted_.pos=world::worldVector(map["spawns"][0],100000_fx);}
 }
 void Client::updateStreaming() {
@@ -373,6 +382,21 @@ void Client::updateStreaming() {
     Vec3 extent{radius,radius,radius};world::Bounds regions[2]={{predicted_.pos-extent,predicted_.pos+extent},{predicted_.pos-extent,predicted_.pos+extent}};
     for(const auto& actor:latest_.characters)if(actor.slot==latest_.localSlot)regions[1]={actor.pos-extent,actor.pos+extent};
     streamedCollision_->prepareRegions(regions);
+}
+// Hook 3: the server's extension boxes become part of the collision this client predicts against (the client's own setup run only
+// knows the setup-time boxes), and changed extension sub-records queue for the application (takeExtensionRecords).
+void Client::applyExtensions() {
+    if(!latest_.extTable.empty()&&latest_.extTable!=extTableBytes_){
+        actor::ActorExtensionTable t;
+        if(actor::decodeExtensionTable(latest_.extTable,t)){actor::applyExtensionBoxes(collision_,t.boxes);extTable_=std::move(t);extTableBytes_=latest_.extTable;++extTableVersion_;}
+    }
+    for(const auto& [key,bytes]:latest_.extRecords){
+        auto seen=extSeen_.find(key);
+        if(seen!=extSeen_.end()&&seen->second==bytes)continue;
+        extSeen_[key]=bytes;
+        if((key>>16)<extNames_.size())extInbox_.push_back({extNames_[key>>16],uint16_t(key&0xFFFF),bytes.substr(1),latest_.tick});
+    }
+    if(extInbox_.size()>4096)extInbox_.erase(extInbox_.begin(),extInbox_.end()-4096);
 }
 void Client::predict(const actor::Input& input) {
     // Never predict into a missing cell; keep authoritative pose until collision is available.
@@ -406,6 +430,7 @@ void Client::poll(uint64_t now) {
             predictedLocomotion_=(!latest_.locomotion.empty()&&a.ok()&&!a.remaining()&&actor::valid(l))?l:actor::LocomotionBody{};
             if(latest_.locomotion.empty())predictedLocomotion_.life=predicted_.life;
         }
+        applyExtensions();
         if(!ready_)sequence_=latest_.ack;
         while(!pending_.empty()&&pending_.front().sequence<=latest_.ack)pending_.pop_front();
         for(const auto& input:pending_)predict(input);

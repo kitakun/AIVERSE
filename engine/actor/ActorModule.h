@@ -137,6 +137,9 @@ public:
     bool validatePortableWorld(const World&,uint32_t tick)const;
 
     const world::SpatialWorld& collision() const { return collision_; }
+    // Hook 3 (ActorExtension.cpp): what the server replicates to player `slot`; empty without an active extension.
+    void extensionNet(const Simulation&,uint8_t slot,ActorExtensionNet& out) const;
+    std::vector<std::string> extensionNames() const;   // active extensions in name order (index = record key >> 16)
     const std::shared_ptr<const world::LocomotionMap>& locomotionMap() const { return locomotionMap_; }
     void setContentReader(world::AssetReader);
     bool readyToStep(Simulation&);

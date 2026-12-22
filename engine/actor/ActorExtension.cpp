@@ -57,18 +57,21 @@ bool ActorHost::removeExtensionBox(Simulation& sim,uint32_t id) {
 // The SpatialWorld (host member, not World state) follows the World resource: after rollback or load a door that was open
 // at the snapshot is solid again. Meshes are rebuilt whenever collision changed: a navmesh is bound to the exact collision
 // hash it was built from (lib::bots::navPath refuses a stale one), so every mesh is rebuilt, not only the extension regions.
+bool applyExtensionBoxes(world::SpatialWorld& collision,const std::map<uint32_t,world::Bounds>& boxes) {
+    std::vector<uint32_t> drop;bool ok=true;
+    for(const auto& [id,c]:collision.colliders())
+        if(id>=kExtensionColliderBase&&id<kExtensionColliderEnd){
+            const auto it=boxes.find(id);
+            if(it==boxes.end()||!sameBounds(it->second,c.bounds))drop.push_back(id);
+        }
+    for(auto id:drop)collision.remove(id);
+    for(const auto& [id,b]:boxes)if(!collision.colliders().contains(id)&&!collision.add({id,b}))ok=false;
+    return ok;
+}
 void ActorHost::syncExtensionCollision(Simulation& sim) {
     if(extensions_.empty())return;
     if(const auto* table=sim.world().resourceConst<ActorExtensionBoxes>()){
-        std::vector<uint32_t> drop;
-        for(const auto& [id,c]:collision_.colliders())
-            if(id>=kExtensionColliderBase&&id<kExtensionColliderEnd){
-                const auto it=table->boxes.find(id);
-                if(it==table->boxes.end()||!sameBounds(it->second,c.bounds))drop.push_back(id);
-            }
-        for(auto id:drop)collision_.remove(id);
-        for(const auto& [id,b]:table->boxes)if(!collision_.colliders().contains(id)&&!collision_.add({id,b}))
-            throw std::logic_error("actor extension: a saved box is invalid");
+        if(!applyExtensionBoxes(collision_,table->boxes))throw std::logic_error("actor extension: a saved box is invalid");
     }
     if(collision_.mutationVersion()!=extensionNavVersion_){
         std::string error;
@@ -102,6 +105,51 @@ void ActorHost::hashExtensions(const Simulation& sim,Hasher& hash) const {
         }
     }
     for(const auto& e:extensions_){hash.str(e.name);if(e.hashState)e.hashState(sim,hash);}
+}
+// ---------------------------------------------------------------- replication (hook 3)
+// Table record: version, next id, boxes (id, min, max), nav regions (min, max, door). The same bytes while nothing changed, so the
+// snapshot-delta layer sends it once and again only after a box or region changed.
+bool ActorRecordSink::put(uint16_t id,std::string_view bytes) {
+    if(bytes.size()>kExtensionRecordMax)return false;
+    records[id]=std::string(bytes);return true;
+}
+std::vector<std::string> ActorHost::extensionNames() const {
+    std::vector<std::string> names;for(const auto& e:extensions_)names.push_back(e.name);return names;
+}
+void ActorHost::extensionNet(const Simulation& sim,uint8_t slot,ActorExtensionNet& out) const {
+    out={};
+    if(extensions_.empty())return;
+    {
+        Archive a(&out.table);uint8_t version=kExtensionRecordVersion;a(version);
+        ActorExtensionBoxes none;const auto* t=sim.world().resourceConst<ActorExtensionBoxes>();if(!t)t=&none;
+        uint32_t next=t->next;a(next);
+        a.count(t->boxes.size(),28);
+        for(const auto& [id,b]:t->boxes){uint32_t i=id;auto lo=b.min,hi=b.max;a(i);io(a,lo);io(a,hi);}
+        const size_t first=std::min(firstExtensionRegion_,buildingRegions_.size());
+        a.count(buildingRegions_.size()-first,28);
+        for(size_t i=first;i<buildingRegions_.size();++i){auto lo=buildingRegions_[i].bounds.min,hi=buildingRegions_[i].bounds.max,door=buildingRegions_[i].door;io(a,lo);io(a,hi);io(a,door);}
+    }
+    for(size_t i=0;i<extensions_.size()&&i<4096;++i){
+        if(!extensions_[i].encodeRecords)continue;
+        ActorRecordSink sink;sink.slot=slot;extensions_[i].encodeRecords(sim,sink);
+        for(const auto& [id,bytes]:sink.records)out.records[uint32_t(i)<<16|id]=std::string(1,char(kExtensionRecordVersion))+bytes;
+    }
+}
+bool decodeExtensionTable(const std::string& bytes,ActorExtensionTable& out) {
+    Archive a(bytes);uint8_t version=0;a(version);
+    if(!a.ok()||version!=kExtensionRecordVersion)return false;
+    ActorExtensionTable t;a(t.next);
+    const uint32_t n=a.count(0,28);
+    if(!a.ok()||n>100000)return false;
+    for(uint32_t k=0;k<n;++k){
+        uint32_t id=0;world::Bounds b;a(id);io(a,b.min);io(a,b.max);
+        if(!a.ok()||id<kExtensionColliderBase||id>=kExtensionColliderEnd||id>=t.next||!t.boxes.emplace(id,b).second)return false;
+    }
+    const uint32_t m=a.count(0,28);
+    if(!a.ok()||m>4096)return false;
+    for(uint32_t k=0;k<m;++k){ActorExtensionNav r;io(a,r.bounds.min);io(a,r.bounds.max);io(a,r.door);if(!a.ok())return false;t.nav.push_back(r);}
+    if(!a.ok()||a.remaining())return false;
+    out=std::move(t);return true;
 }
 bool ActorHost::serializeExtensions(Simulation& sim,Archive& archive) {
     if(extensions_.empty())return true;

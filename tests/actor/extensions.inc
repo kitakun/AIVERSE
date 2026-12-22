@@ -1,7 +1,7 @@
 // Actor host extension hooks (engine/actor/ActorExtension.h): setup boxes, tick-time removal, hash, save / rollback, nav.
 // The test extension builds a closed 8 m room (4 walls, one doorway on +Z filled by a door box), declares it as a nav region
 // and removes the door at map testRoom.openAt. Its state is one World resource, hashed and saved by the extension.
-struct TestRoomState { uint32_t doorId=0;bool open=false; };
+struct TestRoomState { uint32_t doorId=0;bool open=false;uint32_t counter=0; };   // counter: +1 every 10 ticks up to 8, replicated as extension record 1
 Vec3 roomAt(double x,double y,double z){return {Real::fromRatio(int64_t(x*100),100),Real::fromRatio(int64_t(y*100),100),Real::fromRatio(int64_t(z*100),100)};}
 void testRoomSetup(actor::ActorSetupContext& c) {
     const auto& block=c.map["testRoom"];
@@ -18,6 +18,7 @@ void testRoomSetup(actor::ActorSetupContext& c) {
 }
 void testRoomTick(actor::ActorTickContext& c) {
     auto* s=c.sim.world().resource<TestRoomState>();
+    if(c.tick()>0&&c.tick()%10==0&&s->counter<8)++s->counter;
     if(!s->open&&c.tick()>=uint32_t(c.map["testRoom"].getInt("openAt",40))){CHECK(c.removeBox(s->doorId));CHECK(!c.removeBox(s->doorId));s->open=true;(void)c.rng().next();CHECK(!c.declareNavRegion({},{}));}
 }
 actor::ActorExtension testRoomExtension() {
@@ -25,9 +26,14 @@ actor::ActorExtension testRoomExtension() {
     e.wants=[](const Json&,const Json& map){return map["testRoom"].isObject();};
     e.access=[]{SystemAccess a;a.writeResource<TestRoomState>();return a;};
     e.setup=testRoomSetup;e.tick=testRoomTick;
-    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<TestRoomState>();h.u32(s->doorId);h.u32(s->open);};
-    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<TestRoomState>();a(s.doorId,s.open);};
-    e.load=[](Simulation& sim,Archive& a){TestRoomState s;a(s.doorId,s.open);if(!a.ok())return false;sim.world().setResource<TestRoomState>(s);return true;};
+    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<TestRoomState>();h.u32(s->doorId);h.u32(s->open);h.u32(s->counter);};
+    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<TestRoomState>();a(s.doorId,s.open,s.counter);};
+    e.load=[](Simulation& sim,Archive& a){TestRoomState s;a(s.doorId,s.open,s.counter);if(!a.ok())return false;sim.world().setResource<TestRoomState>(s);return true;};
+    e.encodeRecords=[](const Simulation& sim,actor::ActorRecordSink& sink){
+        const auto* s=sim.world().resourceConst<TestRoomState>();
+        std::string counter;Archive a(&counter);uint32_t value=s->counter;a(value);
+        sink.put(1,counter);sink.put(2,"constant");
+    };
     return e;
 }
 namespace {
@@ -40,6 +46,70 @@ void drive(Simulation& sim,uint8_t slot,Real yaw,int32_t forward=1000){
     auto c=actor::command(slot,in);c.tick=sim.tick();sim.inject(c);
 }
 bool insideRoom(Vec3 p){return fxAbs(p.x)<Real::fromRatio(38,10)&&fxAbs(p.z)<Real::fromRatio(38,10);}
+}
+// Hook 3 over the authority protocol: collision changes and extension records reach remote clients and late joiners.
+void extensionReplication() {
+    auto rules=roomRules();
+    auto map=roomMap(R"({"openAt":40})",R"([{"team":1},{"team":2}])","[[0,0.01,8],[-30,0.01,-30]]");
+    net::authority::Server server(rules,map);auto pair=net::makeLoopbackPair({30,8,42});
+    CHECK(server.attach(1,std::move(pair.first)));net::authority::Client client(rules,map,std::move(pair.second));
+    const auto doorId=server.simulation().world().resourceConst<TestRoomState>()->doorId;
+    CHECK(client.collision().colliders().contains(doorId));
+    std::vector<net::authority::Client::ExtensionRecord> got;
+    bool gonePrev=false,doorShownGone=false;int measured=0;Real worst{};
+    uint64_t now=0;
+    auto pump=[&](uint64_t until,bool walk,net::authority::Client* second=nullptr){
+        for(;now<until;now+=5){
+            const auto before=client.predicted().pos;const auto tickBefore=client.snapshot().tick;
+            client.poll(now);server.poll(now);if(second)second->poll(now);
+            if(client.snapshot().tick!=tickBefore&&gonePrev){++measured;worst=fxMax(worst,(client.predicted().pos-before).lengthSq());}
+            gonePrev=!client.collision().colliders().contains(doorId);doorShownGone|=gonePrev;
+            for(auto& r:client.takeExtensionRecords())got.push_back(std::move(r));
+            if(now%20==0){
+                actor::Input i;i.forward=walk?1000:0;i.yaw=Real::fromRatio(1,2);client.submit(i);
+                if(second){actor::Input j;second->submit(j);}
+                server.step();
+            }
+        }
+    };
+    // 1. The door box is solid on the client until the server removes it (tick 40), then the client's collision loses it too.
+    pump(400,true);
+    CHECK(client.ready()&&server.simulation().tick()>10);
+    CHECK(client.collision().colliders().contains(doorId)==false||server.simulation().tick()<40);
+    pump(2500,true);
+    CHECK(server.simulation().tick()>100);
+    CHECK(!client.collision().colliders().contains(doorId)&&doorShownGone);
+    CHECK(client.extensionTable().boxes.size()==6&&!client.extensionTable().boxes.contains(doorId)&&client.extensionTableVersion()>=1);
+    // The doorway is open for prediction: the client walked through it and the server's authoritative pose agrees.
+    CHECK(client.predicted().pos.z<Real::fromRatio(2,1));
+    pump(3200,false);
+    CHECK(client.pending()==0||client.predicted().pos.z<Real::fromRatio(2,1));
+    const auto authoritative=character(server.simulation(),1).pos;
+    CHECK((client.predicted().pos-authoritative).lengthSq()<Real::fromRatio(1,100));
+    CHECK(measured>5&&worst<Real::fromRatio(1,400));   // once the client knows the opening, no snapshot moves its predicted pose by more than 5 cm
+    std::printf("actor extension replication: door gone on the client, predicted-vs-authoritative worst correction^2 %.6f m over %d snapshots\n",worst.toDouble(),measured);
+    // 2. Extension records: counter (id 1) delivered on change only, the constant (id 2) once.
+    int64_t last=-1;uint32_t deliveries=0,constants=0;
+    for(const auto& r:got){
+        CHECK(r.extension=="test.room");
+        if(r.id==1){Archive a(r.bytes);uint32_t v=0;a(v);CHECK(a.ok()&&int64_t(v)>last);last=v;++deliveries;}
+        else if(r.id==2){CHECK(r.bytes=="constant");++constants;}
+        else CHECK(false);
+    }
+    CHECK(deliveries>=3&&deliveries<=9&&last==8&&constants==1);
+    CHECK(server.simulation().world().resourceConst<TestRoomState>()->counter==8);
+    // 3. A late joiner (after the door opened and the counter finished) gets the table and every record on join.
+    auto pair2=net::makeLoopbackPair({30,8,43});
+    CHECK(server.attach(2,std::move(pair2.first)));net::authority::Client late(rules,map,std::move(pair2.second));
+    CHECK(late.collision().colliders().contains(doorId));     // its own setup knows the door
+    pump(4000,false,&late);
+    CHECK(late.ready());
+    CHECK(!late.collision().colliders().contains(doorId)&&late.extensionTable().boxes.size()==6&&late.extensionTable().nav.size()==1);
+    CHECK(late.extensionTable().nav[0].bounds.max==roomAt(8.2,5,8.2)&&late.extensionTable().nav[0].door==roomAt(0,0.01,5.7));
+    auto lateRecords=late.takeExtensionRecords();
+    CHECK(lateRecords.size()==2&&lateRecords[0].id==1&&lateRecords[1].id==2);
+    {Archive a(lateRecords[0].bytes);uint32_t v=0;a(v);CHECK(a.ok()&&v==8);}
+    std::puts("actor extension replication passed");
 }
 void actorExtensions() {
     auto rules=roomRules();
@@ -118,5 +188,6 @@ void actorExtensions() {
     for(int i=0;i<150;++i)botA->step();
     auto botB=simulation(rules,botMap);CHECK(botB->deserialize(botBytes));for(int i=0;i<150;++i)botB->step();
     CHECK(botB->checksum()==botA->checksum()&&character(*botB,2).pos==character(*botA,2).pos);
+    extensionReplication();
     std::puts("actor extension hooks passed");
 }

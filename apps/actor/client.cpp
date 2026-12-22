@@ -3,6 +3,7 @@
 #include "engine/game/GameCore.h"
 #include "engine/net/authority/Session.h"
 #include "engine/actor/Project.h"
+#include "engine/actor/ActorClientExtension.h"
 #include "engine/render/CameraBehavior.h"
 #include "engine/render/CameraShoulder.h"
 #include "LastStandingHud.h"
@@ -219,6 +220,8 @@ struct App {
     render::CameraShoulder shoulder;
     uint32_t shoulderLife=0;
     net::authority::Snapshot previousSnapshot,received;uint32_t lastSnapshotTick=0;double snapshotAge=0;
+    std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
+    bool extensionActive(const std::string& name) const {return std::find(activeExtensions.begin(),activeExtensions.end(),name)!=activeExtensions.end();}
 
     // Data-driven semantic mapping: games may replace this context with their own JSON assets.
     // These defaults reproduce the reference FPS controls; the network command layout is unchanged.
@@ -421,7 +424,7 @@ struct App {
         loadAnimatedCharacter(device);
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/assets/lang"});
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
-        geometry=actor::host(sim).collision();
+        geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
         rotatedBoxes.clear();
         for(const auto& b:map["colliders"].items())if(b.has("yaw"))rotatedBoxes.push_back({world::worldVector(b["center"],100000_fx),world::worldVector(b["half"],100000_fx),b["yaw"].fx()});
         if(map["world"].getBool("async"))streamedScene=std::make_unique<world::WorldScene>(map["world"],contentReader);
@@ -1036,6 +1039,11 @@ struct App {
         horizonFrameTiming.begin(device,streamedScene.get());
         gui.newFrame(dt);
         auto actor=client->predicted();viewTime+=dt;
+        // Actor extensions: the server's collision changes reach the drawn / line-of-sight geometry too, and the extensions' records are delivered.
+        if(client->extensionTableVersion()!=extensionTableSeen){extensionTableSeen=client->extensionTableVersion();actor::applyExtensionBoxes(geometry,client->extensionTable().boxes);std::fprintf(stderr,"[actor client] extension collision table #%u at tick %u: %zu boxes, %zu nav regions\n",extensionTableSeen,client->snapshot().tick,client->extensionTable().boxes.size(),client->extensionTable().nav.size());}
+        for(const auto& record:client->takeExtensionRecords())
+            for(const auto& e:actor::actorClientExtensions())if(e.name==record.extension&&e.onRecord)
+                e.onRecord(record.id,{reinterpret_cast<const uint8_t*>(record.bytes.data()),record.bytes.size()},record.tick);
         presentHaptics(std::clamp(dt,0.0,0.25),actor);
         updateCharacterAnimations(dt,actor);
         if(actor.reloadUntil&&!lastReload)audio.play("reload");
@@ -1125,6 +1133,10 @@ struct App {
             auto at=visual(world::relativeTo(ride->pos,origin,32));float yaw=float(ride->yaw.toDouble());
             if(rideBefore){auto from=visual(world::relativeTo(rideBefore->pos,origin,32));at=from+(at-from)*interpolation;yaw=render::lerpTurns(float(rideBefore->yaw.toDouble()),yaw,interpolation);}
             cam=render::chaseCamera(at,yaw,chase);localEye=cam.eye();
+        }
+        for(const auto& e:actor::actorClientExtensions())if(e.camera&&extensionActive(e.name)) {
+            actor::ClientCameraContext cc;cc.dt=float(dt);cc.tick=client->snapshot().tick;cc.slot=actor.slot;cc.origin=origin;cc.observer=actor.pos;cc.camera=cam;cc.lens=look.settings;
+            if(e.camera(cc)){cam=cc.camera;localEye=cam.eye();}
         }
         if(aimHeld)cam.fovY=(weapon.range>=700_fx||(actor.attachments[actor.weaponIndex]&1))?0.28f:0.65f;
         audio::ListenerPose listener;auto globalEye=visual(eye);listener.pos[0]=globalEye.x;listener.pos[1]=globalEye.y;listener.pos[2]=globalEye.z;auto forward=render::normalize(cam.target-cam.eye());listener.forward[0]=forward.x;listener.forward[1]=forward.y;listener.forward[2]=forward.z;audio.setListener(listener);
@@ -1337,6 +1349,10 @@ struct App {
             else box(projectile.pos,{0.15f,0.15f,0.15f},projectile.kind?render::float4{0.2f,0.3f,0.15f,1}:render::float4{1,0.8f,0.2f,1});
         }
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
+        for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
+            actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;
+            e.draw(dc);
+        }
         genericSceneView.submitPackets(renderer,worldPackets);
         worldPackets.clear();
         // Preserve the original intermediate zone wall ordering. Its host
@@ -1384,6 +1400,11 @@ struct App {
             ImGui::PushTextWrapPos(580);ImGui::TextUnformatted(lang.tr("actor.systems.controls").c_str());ImGui::PopTextWrapPos();
             if(held("ShowInventory"))for(auto item:actor.bag)ImGui::TextUnformatted(lang.tr("actor.item",i18n::Args().str("name",lang.tr("actor.item."+std::to_string(item.type))).num("count",item.count)).c_str());
             if(config.mode=="bomb")ImGui::TextUnformatted(lang.tr("actor.round",i18n::Args().num("round",client->snapshot().round).num("a",client->snapshot().match.scoreA).num("b",client->snapshot().match.scoreB).num("bomb",client->snapshot().match.planted?std::max(0,int(client->snapshot().match.bombExplodes)-int(client->snapshot().tick))/int(config.tickRate):0)).c_str());
+        }
+        for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {
+            actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;
+            hc.line=[](const std::string& line){ImGui::TextUnformatted(line.c_str());};
+            e.hud(hc);
         }
         ImGui::End();
         drawInputSettings();

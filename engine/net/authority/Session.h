@@ -5,6 +5,7 @@
 #include <deque>
 #include <filesystem>
 #include <array>
+#include <map>
 #include <optional>
 
 namespace aiverse::actor { class ActorPersistentSession; }
@@ -24,6 +25,8 @@ struct Snapshot {
     lib::mechanics::RaceView race;        // own race standing (map "race")
     std::array<TraversalPose,201> traversal{}; // indexed by visible character slot
     std::string locomotion;               // own actor::LocomotionBody bytes (rules `locomotion`), empty otherwise
+    std::string extTable;                 // actor extensions (ActorExtension.h): box / nav-region table record, empty without an extension
+    std::map<uint32_t,std::string> extRecords;   // extension sub-records (extension index << 16 | id) -> version byte + bytes
 };
 Bytes encodeSnapshot(const Snapshot& snapshot);
 bool decodeSnapshot(const Bytes&,Snapshot& out);
@@ -92,6 +95,14 @@ public:
     const actor::CharacterSnapshot& predicted()const{return predicted_;}
     // Predicted locomotion mode state (rules `locomotion`); default-constructed without it.
     const actor::LocomotionBody& predictedLocomotion()const{return predictedLocomotion_;}
+    // Actor extensions (hook 3). collision() is what prediction runs against: the map's plus the server's extension boxes.
+    const world::SpatialWorld& collision()const{return collision_;}
+    const actor::ActorExtensionTable& extensionTable()const{return extTable_;}
+    uint32_t extensionTableVersion()const{return extTableVersion_;}   // grows whenever the applied table changed
+    // Extension sub-records that arrived or changed since the last call (full table on join), oldest first.
+    struct ExtensionRecord{std::string extension;uint16_t id=0;std::string bytes;uint32_t tick=0;};
+    std::vector<ExtensionRecord> takeExtensionRecords(){return std::exchange(extInbox_,{});}
+    const std::map<uint32_t,std::string>& extensionRecords()const{return extSeen_;}   // latest bytes per (extension index << 16 | id)
     bool ready()const{return ready_;}
     bool connected()const{return conn_->state()!=ConnState::Closed;}
     uint32_t nextSequence()const{return sequence_+1;}
@@ -110,6 +121,9 @@ private:
     uint64_t content_=0;
     lib::delta::DeltaReceiver delta_;
     std::unique_ptr<world::CollisionStream> streamedCollision_;
+    std::vector<std::string> extNames_;actor::ActorExtensionTable extTable_;std::string extTableBytes_;uint32_t extTableVersion_=0;
+    std::map<uint32_t,std::string> extSeen_;std::vector<ExtensionRecord> extInbox_;
+    void applyExtensions();
     void predict(const actor::Input&);
 };
 }

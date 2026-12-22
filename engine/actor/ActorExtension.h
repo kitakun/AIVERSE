@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 namespace aiverse::actor {
@@ -58,6 +59,29 @@ private:
 };
 using ActorSetupContext=ActorExtensionContext;
 using ActorTickContext=ActorExtensionContext;
+// Replication to clients (hook 3). Every sub-record is {uint16 id, bytes}; the engine prefixes one version byte
+// (kExtensionRecordVersion) and the snapshot-delta layer resends it only when its bytes changed since the client's
+// acknowledged snapshot (the whole table on join). Written per receiving player (`slot`), usually the same bytes for all.
+constexpr uint8_t kExtensionRecordVersion=1;
+constexpr size_t kExtensionRecordMax=60000;   // bytes per sub-record (the delta layer caps a record at 64 KiB)
+struct ActorRecordSink {
+    uint8_t slot=0;                                  // the receiving player
+    bool put(uint16_t id,std::string_view bytes);    // false (and nothing stored) when too large; a repeated id replaces
+    std::map<uint16_t,std::string> records;
+};
+// A nav region an extension declared in setup (replicated so a late joiner and tools see the same regions the server has).
+struct ActorExtensionNav { world::Bounds bounds;Vec3 door{}; };
+// Decoded extension collision record: the box table, and the nav regions.
+struct ActorExtensionTable {
+    std::map<uint32_t,world::Bounds> boxes;uint32_t next=kExtensionColliderBase;
+    std::vector<ActorExtensionNav> nav;
+};
+bool decodeExtensionTable(const std::string& bytes,ActorExtensionTable& out);
+// Makes the extension-range colliders of `collision` equal to `boxes` (host re-sync after a restore; a client applying the
+// server's table). False when a box was refused by the SpatialWorld (the others are still applied).
+bool applyExtensionBoxes(world::SpatialWorld& collision,const std::map<uint32_t,world::Bounds>& boxes);
+// What the server replicates per player: the table record and the extension sub-records keyed (extension index << 16 | id).
+struct ActorExtensionNet { std::string table;std::map<uint32_t,std::string> records; };
 // One project feature, as a registration record (like game::HostSystemsKind): plain data and callbacks over the World, no class
 // hierarchy (tools/ecs/check_ecs.py forbids `virtual` in simulation code). The record is stateless; extension state is World data.
 // Every callback except `name` is optional.
@@ -70,6 +94,7 @@ struct ActorExtension {
     std::function<void(const Simulation&,Hasher&)> hashState;
     std::function<void(const Simulation&,Archive&)> save;               // writes the extension state, nothing else
     std::function<bool(Simulation&,Archive&)> load;                     // reads exactly what save wrote
+    std::function<void(const Simulation&,ActorRecordSink&)> encodeRecords;   // state for clients (see ActorClientExtension.h); read-only
 };
 // Replaces an extension of the same name. Register before any Simulation is set up.
 void registerActorExtension(ActorExtension);
