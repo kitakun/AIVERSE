@@ -13,6 +13,9 @@
 //   input     once per frame, before the frame's input is packed (hook 4): ctx.command(id,arg) sends a command to the server
 //             extension (ActorExtension::onCommand). One command per frame; a second call in the same frame replaces the first
 //             (logged once per process). The client never runs the command itself; its effect arrives through hook 3.
+//   hideBox   hook 12b: true for an extension collision box (id in the extension range) the engine must not draw: collision the
+//             extension presents with its own models, like "hidden": true map colliders (hook 12). Asked per box and frame while
+//             the box is near the observer; any active extension answering true hides it.
 //   lanLabel / lanAccepts  LAN mode (hook 8, `--lan`): the label this client advertises while it hosts, and which advertised labels it
 //             will join (see lanLabelNow / lanAcceptsLabel / chooseLanHost below).
 #include "engine/render/CameraBehavior.h"
@@ -108,6 +111,7 @@ struct ActorClientExtension {
     std::function<bool(ClientCameraContext&)> camera;
     std::function<void(ClientHudContext&)> hud;
     std::function<void(ClientInputContext&)> input;
+    std::function<bool(uint32_t id,const world::Bounds& bounds)> hideBox;   // hook 12b, see above
     // LAN mode (hook 8). lanLabel is asked about once a second while this client hosts; the string is advertised on the LAN
     // (empty = stop advertising, nobody can find this host). lanAccepts decides whether a host's label is worth joining.
     // Leave both empty for the engine defaults: the label "open", and a label is accepted when it is exactly "open".

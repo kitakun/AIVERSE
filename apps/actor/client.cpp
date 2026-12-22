@@ -444,6 +444,10 @@ struct App {
     std::vector<int> framePresses;   // platform::Key values pressed since the last frame (ActorClientExtension::input)
     std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
     bool extensionActive(const std::string& name) const {return std::find(activeExtensions.begin(),activeExtensions.end(),name)!=activeExtensions.end();}
+    bool extensionHidesBox(uint32_t id,const world::Bounds& b) const {   // hook 12b: an active client extension presents this box itself
+        for(const auto& e:actor::actorClientExtensions())if(e.hideBox&&extensionActive(e.name)&&e.hideBox(id,b))return true;
+        return false;
+    }
 
     // Data-driven semantic mapping: games may replace this context with their own JSON assets.
     // These defaults reproduce the reference FPS controls; the network command layout is unchanged.
@@ -1543,7 +1547,8 @@ struct App {
         for(auto id:geometry.query({actor.pos-extent,actor.pos+extent})) {
             if(chunks.enabled()&&id!=1&&id<actor::kBuildingColliderBase)continue;   // generated buildings are not in the chunk files
             if(id>=actor::kRotatedColliderBase&&id<actor::kExtensionColliderBase&&mapHasRotatedBoxes)continue;
-            if(hiddenColliders.contains(id))continue;   // "hidden": true map colliders (hook 12)      // triangles of rotated boxes: drawn above (extension boxes are plain boxes: drawn here)
+            if(hiddenColliders.contains(id))continue;   // "hidden": true map colliders (hook 12)
+            if(id>=actor::kExtensionColliderBase&&id<actor::kExtensionColliderEnd&&extensionHidesBox(id,geometry.colliders().at(id).bounds))continue;   // hook 12b      // triangles of rotated boxes: drawn above (extension boxes are plain boxes: drawn here)
             const auto& b=geometry.colliders().at(id).bounds;
             // Draw relative to the observer before converting coordinates to floating point.
             auto base=Vec3{(b.min.x+b.max.x)/2,b.min.y,(b.min.z+b.max.z)/2};
