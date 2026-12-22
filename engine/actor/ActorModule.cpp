@@ -360,6 +360,7 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
     }
     locomotionMap_=config_.locomotion ? world::LocomotionMap::read(map,collision_) : nullptr;
     auto buildingLoot=buildMapBuildings(map);
+    setupExtensions(sim,rules,map);   // ActorExtension.h: after map colliders and buildings, before spawns, bots and navmeshes
     const auto& spawns=map["spawns"];
     if(!spawns.isArray()||spawns.size()<sim.players().size())throw JsonError("actor.spawns: one spawn per player required");
     std::vector<CharacterSnapshot> characters;
@@ -427,6 +428,7 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
         meleeAttacks_[1]={1,m.windup,m.active,m.recovery,total,m.bufferTicks,{1}};
         if(!lib::mechanics::valid(meleeAttacks_))throw JsonError("actor.melee: invalid attack timing");
     }
+    extensionNavVersion_=collision_.mutationVersion();   // the meshes of setupBots saw the extensions' setup boxes
     Hasher hash;hash.str(rules.dump(-1));hash.str(map.dump(-1));if(streamManifest_.getBool("async"))hash.str("world-stream-v1");contentHash_=hash.value();
     // Destination admission has already completed in readyToStep. Commit
     // authorized region moves ahead of every movement/projectile system.
@@ -463,6 +465,18 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
         .read<world::RegionStableIdentity, world::RegionDormantAnchor>()
         .readResource<world::RegionEntityLedger>()
         .writeResource<world::SimulationLodDiagnostics, vehicles::RaceState>(),[](Simulation& s){host(s).tick(s);});
+    // Extensions run last in the actor stage, at the tick boundary: no actor system is iterating when they change collision.
+    if(!extensions_.empty()){
+        SystemAccess access=SystemAccess::named("actor.extensions");
+        access.read<CharacterId,CharacterBody,CharacterHealth,CharacterControl,Projectile,Vehicle,Loot>()
+            .readResource<CharacterIndex,State>().writeResource<ActorExtensionBoxes>().changesStructure().hasOrderedEffects();
+        for(const auto& e:extensions_)if(e.access)access.include(e.access());
+        sim.addSystem(std::move(access),[](Simulation& s){
+            ActorHost& actor=host(s);
+            if(actor.state(s).winner)return;
+            actor.tickExtensions(s);
+        });
+    }
     if(sim.world().resourceConst<world::RegionEntityLedger>())
         sim.addSystem(regionOwnershipAccess(),[](Simulation& s){
             host(s).synchronizeRegionOwnership(s);
@@ -650,6 +664,7 @@ void ActorHost::hashState(Simulation& sim,Hasher& hash) {
     if(race_)race_->hash(w,hash);
     if(botHost_)for(const Entity e:w.resourceConst<CharacterIndex>()->bySlot)if(const auto* m=w.tryGetConst<BotMemory>(e))hash.str(m->bytes);
     if(config_.locomotion)for(const Entity e:w.resourceConst<CharacterIndex>()->bySlot)if(const auto* l=w.tryGetConst<LocomotionBody>(e))hashLocomotionBody(hash,*l);
+    hashExtensions(view,hash);
 }
 // Actor save version 10: written from the components (characters in slot order, dynamic objects in id order,
 // each with its entity handle); older versions are not readable. Typed vehicles write the shared VehicleDrive record
@@ -796,6 +811,7 @@ bool ActorHost::serializeState(Simulation& sim,Archive& archive) {
     archive(bots);
     if(race_)vehicles::VehicleRace::io(archive,race);   // only maps with a race carry the race block
     if(config_.locomotion){if(!sized(locos,256))return false;for(auto& l:locos)io(archive,l);}   // only rules `locomotion` append it
+    if(!serializeExtensions(sim,archive))return false;   // only maps with an active extension append its block
     if(!archive.ok())return false;
     // Validation (also when writing: a corrupt in-memory state must not produce a save).
     const size_t n=spawns_.size();

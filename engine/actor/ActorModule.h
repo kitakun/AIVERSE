@@ -7,6 +7,7 @@
 #include <set>
 #include "ActorSystems.h"
 #include "ActorComponents.h"
+#include "ActorExtension.h"
 #include "engine/mechanics/world/CollisionStream.h"
 #include "engine/mechanics/world/VehicleRegionTransfer.h"
 #include "engine/mechanics/world/RegionMoveRequests.h"
@@ -309,7 +310,20 @@ private:
     Pool<lib::mechanics::VehicleTelemetry> vehicleTelemetry_;
     uint64_t telemetryRevision_ = 0;
     struct BuildingRegion{world::Bounds bounds;Vec3 door{};std::vector<std::pair<Vec3,Vec3>> stairs,halls;};
-    std::vector<BuildingRegion> buildingRegions_;   // generated buildings: footprint (+margin), door, stair flights
+    std::vector<BuildingRegion> buildingRegions_;   // generated buildings: footprint (+margin), door, stair flights; then extension regions
+    // Extension hooks (ActorExtension.h / ActorExtension.cpp). Empty (and every path below inert) unless an extension wants the map.
+    friend class ActorExtensionContext;
+    void setupExtensions(Simulation&,const Json& rules,const Json& map);
+    void tickExtensions(Simulation&);
+    void hashExtensions(const Simulation&,Hasher&) const;
+    bool serializeExtensions(Simulation&,Archive&);
+    void syncExtensionCollision(Simulation&);   // SpatialWorld := ActorExtensionBoxes, then rebuild derived navigation when collision changed
+    uint32_t addExtensionBox(Simulation&,world::Bounds);
+    bool removeExtensionBox(Simulation&,uint32_t id);
+    std::vector<ActorExtension> extensions_;
+    std::shared_ptr<const Json> extensionRules_,extensionMap_;   // what the tick context shows (only with an active extension)
+    size_t firstExtensionRegion_=0;       // buildingRegions_[firstExtensionRegion_..] were declared by extensions
+    uint64_t extensionNavVersion_=0;      // collision_.mutationVersion() the bot meshes were built from (host-local, never saved)
     std::vector<world::Bounds> ladders_,sites_;
     std::map<uint32_t,Real> penetrable_;
     std::vector<Vehicle> initialVehicles_;

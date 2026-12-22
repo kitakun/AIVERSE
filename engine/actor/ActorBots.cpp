@@ -138,6 +138,16 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
     // The navmesh covers each floor; flights of stairs are crossed by walking straight from one end to the other.
     const lib::bots::NavMesh* mesh=nullptr;const BuildingRegion* region=nullptr;
     for(size_t i=0;i<buildingRegions_.size();++i)if(insideXZ(buildingRegions_[i].bounds,a.pos)){mesh=&host.meshes[i];region=&buildingRegions_[i];}
+    // Extension rooms (ActorExtension.h): a bot inside one whose goal lies outside leaves through the room's door first; at the
+    // door (and outside) it walks straight. Generated buildings keep their old behaviour (goals outside are not pursued).
+    if(mesh&&region&&size_t(region-buildingRegions_.data())>=firstExtensionRegion_&&objective&&!insideXZ(region->bounds,*objective)){
+        // "Through the door" = no more than 1 m short of the door point along the way out of the room: from there walk straight
+        // (a plain distance test would flip back to the door point as soon as the bot walks away from it).
+        const auto out=fxNormalize(lib::bots::flat(region->door-(region->bounds.min+region->bounds.max)*Real::fromRatio(1,2)));
+        const auto rel=a.pos-region->door;
+        if(rel.x*out.x+rel.z*out.z>= -1_fx)mesh=nullptr;
+        else objective=region->door;
+    }
     if(objective&&!mesh)for(const auto& r:buildingRegions_)if(insideXZ(r.bounds,*objective)){objective=r.door;break;}
     // Still on a flight (between its ends, inside its lane): finish it toward the objective's height first.
     if(objective&&region)for(const auto& [bottom,top]:region->stairs){
