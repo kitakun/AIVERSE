@@ -1165,7 +1165,7 @@ struct App {
         }
         for(auto id:geometry.query({actor.pos-extent,actor.pos+extent})) {
             if(chunks.enabled()&&id!=1&&id<actor::kBuildingColliderBase)continue;   // generated buildings are not in the chunk files
-            if(id>=actor::kRotatedColliderBase&&!rotatedBoxes.empty())continue;      // triangles of rotated boxes: drawn above
+            if(id>=actor::kRotatedColliderBase&&id<actor::kExtensionColliderBase&&!rotatedBoxes.empty())continue;      // triangles of rotated boxes: drawn above (extension boxes are plain boxes: drawn here)
             const auto& b=geometry.colliders().at(id).bounds;
             // Draw relative to the observer before converting coordinates to floating point.
             auto base=Vec3{(b.min.x+b.max.x)/2,b.min.y,(b.min.z+b.max.z)/2};
