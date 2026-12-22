@@ -28,6 +28,16 @@ namespace aiverse::client {
 GameClient* g_client = nullptr;
 }
 
+#if defined(_WIN32)
+// Dual-GPU laptops: ask the NVIDIA Optimus and AMD PowerXpress drivers to run the game on the discrete GPU.
+// Windows gives every API (GL included) the integrated GPU otherwise. The drivers look these up by name
+// in the executable's export table.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 #if defined(AIVERSE_CLIENT_ACTOR)
 int actorClientMain(int argc, char** argv);   // apps/actor/client.cpp
 #endif

@@ -12,6 +12,7 @@
 #include "engine/net/Udp.h"
 #include "engine/net/WebSocket.h"
 #include "engine/platform/Platform.h"
+#include "engine/platform/GraphicsSettings.h"
 #include "apps/client/HostBoot.h"
 #include "engine/platform/InputFlow.h"
 #include "engine/world/ChunkScene.h"
@@ -1534,8 +1535,9 @@ int actorClientMain(int argc,char** argv) {
     try {
         App app;auto engineRoot=platform::resolveEngineDir(AIVERSE_SOURCE_DIR,argv[0]);
         size_t mapIndex=0;
+        std::string graphics;   // --gfx vulkan|gl (GraphicsSettings.h; AIVERSE_GFX wins)
         std::string sessionTokenFile;std::string project=aiverse::platform::templatesDir(engineRoot)+"/fps_training",connect;
-        for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--connect udp://host:27100 | --listen] [--session-token-file FILE]");}
+        for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--connect udp://host:27100 | --listen] [--session-token-file FILE] [--gfx vulkan|gl]");}
         project=std::filesystem::absolute(project).string();
         std::filesystem::current_path(engineRoot);
         if(!sessionTokenFile.empty()&&(app.listen||connect.empty()))throw std::runtime_error("session token requires --connect");
@@ -1549,6 +1551,8 @@ int actorClientMain(int argc,char** argv) {
 #endif
         } else {auto conn=net::connectTo(connect);if(!conn)throw std::runtime_error("invalid server address");if(!sessionTokenFile.empty()){std::ifstream tokenFile(sessionTokenFile);std::string token;std::getline(tokenFile,token);if(!tokenFile||!aiverse::lib::session::detail::tokenValid(token))throw std::runtime_error("invalid session token file");conn=std::make_unique<aiverse::lib::session::ClientAdmission>(std::move(conn),std::move(token));}app.client=std::make_unique<net::authority::Client>(app.rules,app.map,std::move(conn),app.contentReader);}
         platform::AppConfig cfg;cfg.title="AIVERSE FPS";cfg.width=1280;cfg.height=720;
+        // RHI backend: --gfx, else game.json "graphics" (same rules as apps/client/main.cpp).
+        cfg.graphics=graphics;platform::applyGraphicsSettings(cfg,data.manifest["graphics"],platform::name());
         // The shared loading screen (game.json "splash"; apps/client/HostBoot.h) shows while the app loads.
         client::useEngineAssets(engineRoot);
         platform::AppCallbacks cb;client::HostBoot boot;boot.install(cb,app,data.manifest["splash"],project);
