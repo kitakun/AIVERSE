@@ -6,7 +6,8 @@
 // ActorClientExtensionRegistrar. apps/actor/client.cpp calls it only while the map's setup activated the extension of that name:
 //   onRecord  every sub-record the server extension wrote (ActorExtension::encodeRecords) when it arrives or its bytes change;
 //             a client that joins late gets the current value of every one first. `bytes` excludes the engine's version byte.
-//   draw      once per frame while the scene is staged: world-space boxes.
+//   draw      once per frame while the scene is staged: world-space boxes, static models (ctx.model, hook 11) and point / spot lights
+//             (ctx.light, hook 11).
 //   camera    once per frame after the engine camera is built; return true after changing ctx.camera.
 //   hud       once per frame inside the HUD window: text lines.
 //   input     once per frame, before the frame's input is packed (hook 4): ctx.command(id,arg) sends a command to the server
@@ -29,12 +30,33 @@
 #include <vector>
 namespace aiverse::actor {
 // Positions are world fixed-point (Vec3); the renderer draws relative to `origin` (a 32 m cell) so large worlds stay precise.
+// A static model drawn by the client (hook 11): `path` is project relative (glTF / GLB), loaded and uploaded on first use and kept
+// for the session. `rotation` is a unit quaternion (x,y,z,w) in the engine's right-handed Y-up space.
+struct ClientModelPlacement {
+    std::string path;
+    Vec3 position{};
+    render::quat rotation{};
+    render::float3 scale{1,1,1};
+};
+// A light for this frame (hook 11). A spot has coneDegrees > 0 and shines along `direction`.
+struct ClientLight {
+    Vec3 position{};
+    render::float3 color{1,1,1};
+    float radius=8,intensity=1;
+    render::float3 direction{0,-1,0};
+    float coneDegrees=0;
+};
 struct ClientDrawContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;
     world::Cell origin{};                 // render origin cell: local = world::relativeTo(p,origin,32)
     Vec3 observer{};                      // the local player's predicted position
     // A box with extents `size` (metres) standing on `base` (world: centre of its bottom face), flat colour, like the engine's own markers.
     std::function<void(Vec3 base,render::float3 size,render::float4 color)> box;
+    // Hook 11: static models and lights, re-submitted every frame (nothing is retained between frames except the loaded model).
+    std::function<void(const ClientModelPlacement&)> placeModel;
+    std::function<void(const ClientLight&)> placeLight;
+    void model(const ClientModelPlacement& placement) const {if(placeModel)placeModel(placement);}
+    void light(const ClientLight& l) const {if(placeLight)placeLight(l);}
     void bounds(const world::Bounds& b,render::float4 color) const {
         if(!box)return;
         box(Vec3{(b.min.x+b.max.x)/2,b.min.y,(b.min.z+b.max.z)/2},{float((b.max.x-b.min.x).toDouble()),float((b.max.y-b.min.y).toDouble()),float((b.max.z-b.min.z).toDouble())},color);

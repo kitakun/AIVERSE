@@ -533,6 +533,18 @@ void startWeaponsLoadout() {
     }
     std::puts("actor startWeapons loadout passed");
 }
+// Hook 11: the draw context forwards static models and lights to the client, and does nothing when the client gave no callbacks.
+void clientDrawPlacements() {
+    actor::ClientDrawContext idle;
+    idle.model({"content/a.glb",Vec3{},render::quat{},{1,1,1}});idle.light({});   // unset callbacks: no-op, no crash
+    actor::ClientDrawContext dc;int models=0,lights=0;std::string path;render::float3 scale{};float cone=0;
+    dc.placeModel=[&](const actor::ClientModelPlacement& m){++models;path=m.path;scale=m.scale;};
+    dc.placeLight=[&](const actor::ClientLight& l){++lights;cone=l.coneDegrees;};
+    actor::ClientModelPlacement placement;placement.path="content/a.glb";placement.scale={2,3,4};
+    dc.model(placement);actor::ClientLight lamp;lamp.coneDegrees=90;dc.light(lamp);dc.light(lamp);
+    CHECK(models==1&&lights==2&&path=="content/a.glb"&&scale.x==2&&scale.y==3&&scale.z==4&&cone==90);
+    std::puts("actor client static models and lights passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -616,5 +628,6 @@ void actorExtensions() {
     extensionProjectItems();
     extensionBotGoals();
     startWeaponsLoadout();
+    clientDrawPlacements();
     std::puts("actor extension hooks passed");
 }

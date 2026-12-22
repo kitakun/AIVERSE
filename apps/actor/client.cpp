@@ -325,6 +325,21 @@ struct App {
     // Client-only visual ECS: never add float poses to the authoritative FPS Simulation.
     World characterPresentation;
     std::unique_ptr<render::Model> characterModel;
+    // Static models placed by client extensions (hook 11), keyed by project-relative path; a failed load stays null (warned once).
+    std::map<std::string,std::unique_ptr<render::Model>> extensionModels;
+    const render::Model* extensionModel(gfx::Device& device,const std::string& path) {
+        auto found=extensionModels.find(path);
+        if(found!=extensionModels.end())return found->second.get();
+        std::unique_ptr<render::Model> model;
+        try {
+            std::vector<std::string> warnings;
+            auto reader=[](const std::string& file,std::string& text){return platform::readContentFile(file,text);};
+            model=render::loadModel(projectRoot+"/"+path,reader,&warnings);
+            if(model&&!render::uploadModel(device,*model)){render::releaseModel(device,*model);model.reset();}
+        } catch(const std::exception& error){std::fprintf(stderr,"actor client: model %s: %s\n",path.c_str(),error.what());model.reset();}
+        if(!model)std::fprintf(stderr,"actor client: model %s did not load\n",path.c_str());
+        return extensionModels.emplace(path,std::move(model)).first->second.get();
+    }
     std::shared_ptr<const render::AnimationGraph> characterGraph;
     ::aiverse::view::AppearanceAssetRegistry characterAppearanceRegistry;
     ::aiverse::view::AppearanceAssetRegistry::Snapshot characterAppearance;
@@ -1649,6 +1664,23 @@ struct App {
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
         for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
             actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;
+            uint64_t extensionModelId=0x45580000ull;
+            dc.placeModel=[&](const actor::ClientModelPlacement& placement){
+                const render::Model* model=extensionModel(device,placement.path);
+                if(!model)return;
+                ::aiverse::view::Object packet;
+                packet.id=++extensionModelId;packet.generation=1;
+                packet.draw.model=model;
+                packet.draw.world=render::mat4::trs(visual(world::relativeTo(placement.position,origin,32)),placement.rotation,placement.scale);
+                worldPackets.add(std::move(packet));
+            };
+            dc.placeLight=[&](const actor::ClientLight& light){
+                render::PointLight lamp;
+                lamp.pos=visual(world::relativeTo(light.position,origin,32));
+                lamp.radius=light.radius;lamp.color=light.color;lamp.intensity=light.intensity;
+                if(light.coneDegrees>0)lamp.makeSpot(light.direction,light.coneDegrees);
+                renderer.lights.add(lamp);
+            };
             e.draw(dc);
         }
         genericSceneView.submitPackets(renderer,worldPackets);
@@ -1765,6 +1797,8 @@ struct App {
             render::releaseModel(device,*characterModel);
             characterModel.reset();
         }
+        for(auto& [path,model]:extensionModels)if(model)render::releaseModel(device,*model);
+        extensionModels.clear();
         if(streamedScene)streamedScene->shutdown(device);
         localTraversal={};traversalLife=0;
         server.reset();client.reset();

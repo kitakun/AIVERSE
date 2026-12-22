@@ -1,6 +1,9 @@
 // LAN mode (hook 8): host selection and the default label rules, on a synthetic host list (no sockets).
 void lanSelection() {
     using Host=actor::LanHostCandidate;
+    // Project client extensions (AIVERSE_NATIVE_MODULES) are linked into this binary too: test the engine defaults without them.
+    const auto projectExtensions=actor::detail::clientExtensionRegistry();
+    actor::detail::clientExtensionRegistry().clear();
     // Defaults with no client extension: "open" is joinable, anything else (and empty) is not.
     CHECK(actor::lanLabelNow()=="open");
     CHECK(actor::lanAcceptsLabel("open")&&!actor::lanAcceptsLabel("")&&!actor::lanAcceptsLabel("raid")&&!actor::lanAcceptsLabel("Open"));
@@ -23,5 +26,6 @@ void lanSelection() {
     e.lanLabel=[]{return std::string();};actor::registerActorClientExtension(e);CHECK(actor::lanLabelNow().empty());          // empty = stop advertising
     actor::detail::clientExtensionRegistry().clear();
     CHECK(actor::lanLabelNow()=="open");
+    actor::detail::clientExtensionRegistry()=projectExtensions;
     std::puts("actor LAN host selection passed");
 }
