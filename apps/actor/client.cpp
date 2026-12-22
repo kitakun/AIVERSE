@@ -351,6 +351,9 @@ struct App {
     render::CameraLook look;render::CameraChaseSettings chase;
     render::CameraShoulder shoulder;
     uint32_t shoulderLife=0;
+    // Hook 10: shoulder-camera aim convergence. The world point under the crosshair (camera ray vs collision and
+    // characters); the sent yaw / pitch aim the character at it. sentYaw / sentPitch = the last submitted aim (turns).
+    bool aimValid=false;Vec3 aimPoint{};float sentYaw=0,sentPitch=0;
     net::authority::Snapshot previousSnapshot,received;uint32_t lastSnapshotTick=0;double snapshotAge=0;
     std::vector<int> framePresses;   // platform::Key values pressed since the last frame (ActorClientExtension::input)
     std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
@@ -1161,7 +1164,29 @@ struct App {
                     if(dist>0.5f&&dist<best){best=dist;look.yaw=std::atan2(d.x,d.z)/6.28318530718f;if(look.yaw<0)look.yaw+=1;look.pitch=-0.01f;}
                 }
             }
-            input.yaw=fromQ16(int64_t(look.yaw*65536));input.pitch=fromQ16(int64_t(look.pitch*65536));
+            float aimYaw=look.yaw,aimPitch=look.pitch;
+            if(localThirdPerson&&aimValid) {
+                // Aim from the character's eye (the server's shot origin) at the point under the crosshair, not along the
+                // camera direction: the camera sits a shoulder offset away, so a parallel ray lands beside the crosshair.
+                const auto& self=client->predicted();
+                if(self.health>0&&!self.vehicle) {
+                    const auto from=self.pos+Vec3{{},actor::stanceHeight(self,config.motor)-Real::fromRatio(1,10),{}};
+                    const double dx=(aimPoint.x-from.x).toDouble(),dy=(aimPoint.y-from.y).toDouble(),dz=(aimPoint.z-from.z).toDouble();
+                    const double flat=std::hypot(dx,dz);
+                    if(flat>0.5) {   // a point almost above / below the eye keeps the camera direction
+                        aimYaw=float(std::atan2(dx,dz)/6.283185307179586);if(aimYaw<0)aimYaw+=1;
+                        aimPitch=float(std::atan2(dy,flat)/6.283185307179586);
+                        // Walking stays relative to the camera heading: turn the move vector back by the yaw correction.
+                        float delta=aimYaw-look.yaw;delta-=std::round(delta);
+                        const float radians=delta*6.28318530718f,c=std::cos(radians),s=std::sin(radians);
+                        const float f=float(input.forward),r=float(input.right);
+                        input.forward=int32_t(std::clamp(std::lround(f*c-r*s),-1000L,1000L));
+                        input.right=int32_t(std::clamp(std::lround(f*s+r*c),-1000L,1000L));
+                    }
+                }
+            }
+            sentYaw=aimYaw;sentPitch=aimPitch;
+            input.yaw=fromQ16(int64_t(aimYaw*65536));input.pitch=fromQ16(int64_t(aimPitch*65536));
             if(client->submit(input)){
                 fireQueued=jumpQueued=false;
                 input.action=actor::Action::None;
@@ -1255,6 +1280,40 @@ struct App {
             shoulder.profile.height=standingHeight;
         }
         localThirdPerson=showLocalBody;
+        aimValid=false;
+        if(showLocalBody) {
+            // Crosshair ray: camera position and forward through the collision and the other characters. It starts at the
+            // character's depth (hits between the camera and the character, such as the camera's own boom, do not count).
+            const auto fixed=[](double n){return fromQ16(int64_t(std::llround(n*kQ16One)));};
+            const auto originWorld=Vec3{}-world::relativeTo(Vec3{},origin,32);
+            const auto camEye=cam.eye();const auto camFwd=render::normalize(cam.target-camEye);
+            const double sx=originWorld.x.toDouble()+camEye.x,sy=originWorld.y.toDouble()+camEye.y,sz=originWorld.z.toDouble()+camEye.z;
+            const double dirX=camFwd.x,dirY=camFwd.y,dirZ=camFwd.z;
+            const double ex=eye.x.toDouble(),ey=eye.y.toDouble(),ez=eye.z.toDouble();
+            const double begin=std::max(0.0,(ex-sx)*dirX+(ey-sy)*dirY+(ez-sz)*dirZ);
+            constexpr double kReach=300.0;
+            double reach=kReach;
+            const Vec3 rayStart{fixed(sx+dirX*begin),fixed(sy+dirY*begin),fixed(sz+dirZ*begin)};
+            const auto hit=geometry.cast(rayStart,Vec3{fixed(dirX*(kReach-begin)),fixed(dirY*(kReach-begin)),fixed(dirZ*(kReach-begin))});
+            if(hit.hit)reach=begin+(kReach-begin)*hit.fraction.toDouble();
+            for(const auto& other:client->snapshot().characters) {
+                if(other.slot==actor.slot||other.health<=0)continue;
+                const auto bounds=actor::actorBounds(other,config.motor);
+                const double lo[3]{bounds.min.x.toDouble()-sx,bounds.min.y.toDouble()-sy,bounds.min.z.toDouble()-sz};
+                const double hi[3]{bounds.max.x.toDouble()-sx,bounds.max.y.toDouble()-sy,bounds.max.z.toDouble()-sz};
+                const double dir[3]{dirX,dirY,dirZ};
+                double tNear=begin,tFar=reach;
+                for(int axis=0;axis<3&&tNear<=tFar;++axis) {   // slab test
+                    if(std::fabs(dir[axis])<1e-9){if(lo[axis]>0||hi[axis]<0)tNear=tFar+1;continue;}
+                    double t0=lo[axis]/dir[axis],t1=hi[axis]/dir[axis];
+                    if(t0>t1)std::swap(t0,t1);
+                    tNear=std::max(tNear,t0);tFar=std::min(tFar,t1);
+                }
+                if(tNear<=tFar)reach=tNear;
+            }
+            aimPoint={fixed(sx+dirX*reach),fixed(sy+dirY*reach),fixed(sz+dirZ*reach)};
+            aimValid=true;
+        }
         if(traversalLife!=actor.life || actor.health<=0 || actor.vehicle || !config.locomotion)
             localTraversal={};
         traversalLife=actor.life;
@@ -1294,7 +1353,7 @@ struct App {
                 cue.direction=forward;
                 if(localThirdPerson) {
                     const auto weaponAt=weaponPoseFor(actor,visual(world::relativeTo(actor.pos,origin,32)),
-                        look.yaw*6.28318530718f,look.pitch*6.28318530718f);
+                        sentYaw*6.28318530718f,sentPitch*6.28318530718f);
                     cue.position=weaponAt.muzzle;cue.direction=weaponAt.aim;
                 }
                 fxScene.enqueueCue(std::move(cue),true,fxScene.cueEpoch());
@@ -1425,14 +1484,16 @@ struct App {
             }
             if(remote.health>0) {
                 // Every drawn character holds its weapon (hook 9); remotes also in first person.
-                const float yaw=remote.slot==actor.slot?look.yaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
-                const float pitch=remote.slot==actor.slot?look.pitch*6.28318530718f:float(remote.pitch.toDouble()*6.283185307179586);
+                // The local weapon points where the shot goes (the sent aim, converged on the crosshair).
+                const float yaw=remote.slot==actor.slot?sentYaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
+                const float pitch=remote.slot==actor.slot?sentPitch*6.28318530718f:float(remote.pitch.toDouble()*6.283185307179586);
                 auto& seen=weaponShotSeen[remote.slot];
                 float& flashLeft=weaponFlash[remote.slot];
                 if(seen.first==remote.life && remote.shots>seen.second)flashLeft=0.09f;
                 seen={remote.life,remote.shots};
                 flashLeft=std::max(0.f,flashLeft-float(dt));
-                drawWeapon(remotePackets,remote,weaponPoseFor(remote,position,yaw,pitch),flashLeft);
+                if(remote.owned&(1u<<remote.weaponIndex))   // fists only: nothing in the hand
+                    drawWeapon(remotePackets,remote,weaponPoseFor(remote,position,yaw,pitch),flashLeft);
             }
             if(!animated) {
                 auto transform=render::mat4::translate(position)*render::mat4::scale({0.6f,float(actor::stanceHeight(remote,config.motor).toDouble()),0.6f});
@@ -1524,16 +1585,20 @@ struct App {
         if(fxOriginReady) fxScene.render(renderer.lighting,renderer.viewProj(),cam,&renderer);
         ImGui::SetNextWindowPos({16,16});ImGui::SetNextWindowBgAlpha(0.65f);
         ImGui::Begin("##fps",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoInputs);
-        auto text=lang.tr("actor.status",i18n::Args().num("health",actor.health).num("ammo",actor.ammo).num("reserve",actor.reserve).num("tick",client->snapshot().tick));
+        const bool armed=(actor.owned&(1u<<actor.weaponIndex))!=0;   // false: fists (rules.actor.startWeapons, hook 10)
+        auto text=armed?lang.tr("actor.status",i18n::Args().num("health",actor.health).num("ammo",actor.ammo).num("reserve",actor.reserve).num("tick",client->snapshot().tick))
+                       :lang.tr("actor.statusUnarmed",i18n::Args().num("health",actor.health).num("tick",client->snapshot().tick));
         if(!client->snapshot().race.enabled)ImGui::TextUnformatted(text.c_str());   // a race shows its own HUD (engine/ui/RaceHud.h), no weapons
         if((streamedScene&&!streamedScene->status().complete())||(server&&server->module().streamingStatus()&&!server->module().streamingStatus()->complete()))ImGui::TextUnformatted(lang.tr("actor.worldLoading").c_str());
         if(!client->snapshot().race.enabled){
-        ImGui::TextUnformatted(lang.tr(weapon.nameKey).c_str());
-        if(actor.reloadUntil)ImGui::TextUnformatted(lang.tr("actor.reloading").c_str());
-        else if(actor.ammo==0)ImGui::TextUnformatted(lang.tr("actor.empty").c_str());
+        if(armed) {
+            ImGui::TextUnformatted(lang.tr(weapon.nameKey).c_str());
+            if(actor.reloadUntil)ImGui::TextUnformatted(lang.tr("actor.reloading").c_str());
+            else if(actor.ammo==0)ImGui::TextUnformatted(lang.tr("actor.empty").c_str());
+        }
         for(size_t i=0;i<config.weapons.size();++i) {
             auto label=lang.tr("actor.weaponSlot",i18n::Args().num("slot",int(i+1)).str("weapon",lang.tr(config.weapons[i].nameKey)));
-            ImGui::TextColored(i==actor.weaponIndex?ImVec4(1,0.8f,0.3f,1):ImVec4(0.6f,0.65f,0.7f,1),"%s",label.c_str());
+            ImGui::TextColored(armed&&i==actor.weaponIndex?ImVec4(1,0.8f,0.3f,1):ImVec4(0.6f,0.65f,0.7f,1),"%s",label.c_str());
         }
         }   // !client->snapshot().race.enabled
         ImGui::PushTextWrapPos(580);ImGui::TextUnformatted(lang.tr(!client->ready()?"actor.connecting":client->snapshot().race.enabled?"race.controls":"actor.controls").c_str());ImGui::PopTextWrapPos();
@@ -1586,7 +1651,7 @@ struct App {
         if(actor.velocity.xz().lengthSq()>1_fx)gy+=std::sin(float(viewTime)*10)*3;
         if(actor.reloadUntil)gy+=45+std::sin(float(viewTime)*8)*20;
         float barrel=weapon.pellets>1?35.f:(weapon.range>=700_fx?13.f:22.f);
-        if(!localThirdPerson) {
+        if(!localThirdPerson&&armed) {
         draw->AddQuadFilled({gx-38,h},{gx+70,h},{gx+35,gy+45},{gx-25,gy+45},IM_COL32(44,51,59,255));
         draw->AddRectFilled({gx-barrel,gy},{gx+barrel,gy+105},IM_COL32(80,91,103,255),4);
         draw->AddRectFilled({gx-5,gy-5},{gx+5,gy+10},IM_COL32(160,175,185,255),2);

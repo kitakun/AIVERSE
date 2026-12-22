@@ -491,6 +491,48 @@ void extensionBotGoals() {
     CHECK(loaded->checksum()==straight->checksum()&&character(*loaded,2).pos==character(*straight,2).pos&&botBytes(*loaded)==botBytes(*straight));
     std::puts("actor extension bot goals passed");
 }
+// Hook 10: rules.actor.startWeapons. [] = fists only, a pickup arms the character; absent = the old all-weapons loadout.
+void startWeaponsLoadout() {
+    const auto rulesWith=[](const char* start) {
+        const std::string text=std::string(R"({"actor":{"tickRate":20,"mode":"deathmatch","weapons":[{"damage":25,"magazine":30,"intervalTicks":1},{"damage":20,"magazine":10,"price":500}],"mechanics":{"enabled":true})")+
+            (*start?std::string(",\"startWeapons\":")+start:std::string())+"}}";
+        return Json::parse(text);
+    };
+    auto map=Json::parse(R"({"players":[{"team":1},{"team":2}],"spawns":[[0,0.01,0],[0,0.01,10]],"colliders":[{"id":1,"min":[-100,-2,-100],"max":[100,0,100]}],"loot":[{"pos":[1,0.01,0],"type":100}]})");
+    const auto drive=[](std::unique_ptr<Simulation>& sim,uint32_t buttons,actor::Action action=actor::Action::None) {
+        actor::Input in;in.sequence=sim->tick()+1;in.viewTick=sim->tick();in.buttons=buttons;in.action=action;
+        auto c=actor::command(1,in);c.tick=sim->tick();sim->inject(c);sim->step();
+    };
+    // Empty loadout: no firing, no selection, no reload; a weapon pickup arms the character.
+    auto sim=simulation(rulesWith("[]"),map);
+    CHECK(character(*sim,1).owned==0&&character(*sim,2).owned==0&&character(*sim,1).weaponIndex==0);
+    for(int i=0;i<10;++i)drive(sim,actor::Fire);
+    CHECK(character(*sim,1).shots==0);
+    drive(sim,uint32_t(2u<<5));CHECK(character(*sim,1).weaponIndex==0&&character(*sim,1).owned==0);
+    character(*sim,1).ammo=5;
+    for(int i=0;i<6;++i)drive(sim,actor::Reload);
+    CHECK(character(*sim,1).ammo==5&&character(*sim,1).reloadUntil==0);
+    drive(sim,0,actor::Action::Interact);
+    CHECK(lootOf(*sim).empty()&&character(*sim,1).owned==1&&character(*sim,1).weaponIndex==0&&character(*sim,1).ammo==30);
+    for(int i=0;i<5;++i)drive(sim,actor::Fire);
+    CHECK(character(*sim,1).shots>0);
+    // Save / restore keeps the mask; a restored twin follows the same checksum.
+    auto bare=simulation(rulesWith("[]"),map);for(int i=0;i<5;++i)drive(bare,0);
+    const auto bytes=bare->serialize();auto twin=simulation(rulesWith("[]"),map);CHECK(twin->deserialize(bytes));
+    CHECK(character(*twin,1).owned==0&&twin->checksum()==bare->checksum());
+    // Only the rifle (index 1): exactly that bit, and it is the weapon in hand.
+    auto rifle=simulation(rulesWith("[1]"),map);
+    CHECK(character(*rifle,1).owned==2&&character(*rifle,2).owned==2&&character(*rifle,1).weaponIndex==1&&character(*rifle,1).ammo==10);
+    // Absent: the old loadout (every weapon, the first in hand).
+    auto all=simulation(rulesWith(""),map);
+    CHECK(character(*all,1).owned==3&&character(*all,1).weaponIndex==0&&character(*all,1).ammo==30);
+    // Invalid lists are refused.
+    for(const char* bad:{"[2]","[-1]","[0,0]","[0,1,0,1,0]","\"x\"","[\"a\"]"}) {
+        bool threw=false;try{simulation(rulesWith(bad),map);}catch(const JsonError&){threw=true;}
+        CHECK(threw);
+    }
+    std::puts("actor startWeapons loadout passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -573,5 +615,6 @@ void actorExtensions() {
     extensionTickNav();
     extensionProjectItems();
     extensionBotGoals();
+    startWeaponsLoadout();
     std::puts("actor extension hooks passed");
 }

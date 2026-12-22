@@ -126,6 +126,7 @@
   "actor.editor.noProject": "Choose a character template in New Project.",
 
   "actor.status": "Health: {health}   Ammo: {ammo} / {reserve}   Server tick: {tick}",
+  "actor.statusUnarmed": "Health: {health}   No weapon   Server tick: {tick}",
   "voxel.connecting": "Connecting to the world...",
   "voxel.disconnected": "Disconnected from the server",
   "voxel.dead": "You died - respawning...",

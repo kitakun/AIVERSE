@@ -126,6 +126,7 @@
   "actor.editor.noProject": "Выберите шаблон с персонажами при создании проекта.",
 
   "actor.status": "Здоровье: {health}   Патроны: {ammo} / {reserve}   Тик сервера: {tick}",
+  "actor.statusUnarmed": "Здоровье: {health}   Без оружия   Тик сервера: {tick}",
   "voxel.connecting": "Подключение к миру...",
   "voxel.disconnected": "Связь с сервером потеряна",
   "voxel.dead": "Вы погибли - возрождение...",

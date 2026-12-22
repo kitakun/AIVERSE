@@ -53,6 +53,11 @@ localization key. The legacy `actor.weapon` block remains supported when `weapon
 is absent. The editor weapon panel edits each loadout entry. Existing projects
 can add the array in the FPS panel's advanced rules editor and Apply.
 
+`actor.startWeapons` (optional) lists the weapon indices (0-based into `weapons`, at most four, no duplicates) a character owns
+at spawn, respawn and round restart: `[]` starts with empty slots and fists (`actor.melee`), `[0]` with only the first weapon.
+Absent keeps the old loadout (every weapon; `bomb` mode the first). An unowned weapon cannot fire, reload or be selected;
+picking up weapon loot arms the character and puts it in hand. The client draws no weapon and shows "no weapon" in the HUD.
+
 The client displays a procedural placeholder weapon, flash, cosmetic shot streak,
 magazine/reserve, reload state and a hit marker. Flash and hit markers follow accepted
 server shot/hit counters (they may be delayed by network latency). They are not a
@@ -385,6 +390,12 @@ Third person (shoulder camera with the local body drawn, and every remote charac
 streak are replaced by a weapon mesh in the hand and the `fired` effect cue starts at its muzzle, along the aim.
 `actor.visual.weaponSocket` `{bone, offset, rotation, scale, weapons:[{offset,rotation}]}` places it (default bone `hand.R`;
 without a model or bone the weapon is anchored on the body). First person keeps the overlay.
+
+Aim convergence (shoulder camera only): the camera sits a shoulder offset beside and behind the character, so shooting along
+the camera direction would land beside the crosshair. The client casts the camera ray through the collision and the other
+characters, then sends the yaw / pitch from the character's eye (the server's shot origin) to that point, so shots land under the
+crosshair. The view and the move direction (the move vector is turned back by the yaw correction) are unchanged, the hand
+weapon and the `fired` cue use the same aim, and without a shoulder camera the camera yaw / pitch is sent as before.
 
 
 ### Optional instanced GPU crowd skinning

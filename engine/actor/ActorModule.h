@@ -52,6 +52,7 @@ struct Config {
     Real interestRadius=250_fx,worldLimit=100000_fx;
     MotorConfig motor; WeaponConfig weapon;SystemsConfig systems;MeleeConfig melee;
     std::vector<WeaponConfig> weapons;
+    int32_t startWeapons=-1;   // rules.actor.startWeapons as an owned-weapon bit mask; -1 = absent (all weapons, bomb mode: the pistol)
     std::string mode="deathmatch"; // deathmatch / elimination / lastStanding (legacy "battleRoyale") / bomb (a map "race" decides the round itself)
     uint32_t respawnTicks=180,roundTicks=7200,zoneStart=1800,zoneDuration=7200;
     Vec3 zoneCenter{};Real zoneRadius=2000_fx,zoneEndRadius=10_fx;

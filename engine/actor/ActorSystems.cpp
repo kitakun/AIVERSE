@@ -277,7 +277,7 @@ void ActorHost::action(Simulation& sim,CharacterRef a,Action kind,uint32_t argum
     for(const Entity e:lootEntities(sim)){
         auto& l=*w.tryGet<Loot>(e);
         if(!accessible(l.pos))continue;
-        if(l.type>=100&&l.type<200){auto index=uint32_t(l.type-100);if(a.owned&(1u<<index))continue;a.owned|=uint8_t(1u<<index);a.storedAmmo[index]=l.ammo;a.storedReserve[index]=l.reserve;a.attachments[index]=l.attachments;if(a.weaponIndex==index){a.ammo=l.ammo;a.reserve=l.reserve;}}
+        if(l.type>=100&&l.type<200){auto index=uint32_t(l.type-100);if(a.owned&(1u<<index))continue;const bool hadCurrent=(a.owned&(1u<<a.weaponIndex))!=0;a.owned|=uint8_t(1u<<index);a.storedAmmo[index]=l.ammo;a.storedReserve[index]=l.reserve;a.attachments[index]=l.attachments;if(!hadCurrent&&index<config_.weapons.size()&&index!=a.weaponIndex){a.weaponIndex=uint8_t(index);a.reloadUntil=0;a.switchUntil=sim.tick()+config_.weapons[index].switchTicks;}if(a.weaponIndex==index){a.ammo=l.ammo;a.reserve=l.reserve;}}
         else if(l.type==2){a.armor=100;}
         else if(l.type==9){a.reserve=std::min(100000,a.reserve+30*l.count);}
         else if(l.type>=200&&l.type<300){

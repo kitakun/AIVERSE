@@ -140,6 +140,19 @@ Config readConfig(const Json& root) {
         for(const auto& w:j["weapons"].items())c.weapons.push_back(weapon(w));
     }else c.weapons.push_back(weapon(j["weapon"]));
     c.weapon=c.weapons.front(); // Legacy single-weapon rules remain supported.
+    if(j.has("startWeapons")) {
+        // Spawn loadout (hook 10): weapon indices owned at spawn; [] = fists only. Absent keeps the old loadout.
+        if(!j["startWeapons"].isArray()||j["startWeapons"].size()>4)throw JsonError("actor.startWeapons: expected an array of 0..4 weapon indices");
+        int32_t mask=0;
+        for(const auto& v:j["startWeapons"].items()) {
+            if(!v.isNumber())throw JsonError("actor.startWeapons: expected weapon indices");
+            const auto index=v.integer(-1);
+            if(index<0||size_t(index)>=c.weapons.size())throw JsonError("actor.startWeapons: weapon index out of range");
+            if(mask&(1<<index))throw JsonError("actor.startWeapons: duplicate weapon index");
+            mask|=1<<index;
+        }
+        c.startWeapons=mask;
+    }
     const auto& z=j["zone"];
     if(z.has("center"))c.zoneCenter=vector(z["center"]);
     c.zoneRadius=number(z,"radius",2000_fx,1_fx,100000_fx);
@@ -237,9 +250,10 @@ Config readConfig(const Json& root) {
     return c;
 }
 void ActorHost::equipInitial(CharacterSnapshot& a) const {
-    a.weaponIndex=0;a.owned=config_.mode=="bomb"?1:uint8_t((1u<<config_.weapons.size())-1);
+    a.weaponIndex=0;a.owned=config_.startWeapons>=0?uint8_t(config_.startWeapons):config_.mode=="bomb"?1:uint8_t((1u<<config_.weapons.size())-1);
+    if(config_.startWeapons>0)while(!(a.owned&(1u<<a.weaponIndex)))++a.weaponIndex;   // the first owned weapon is in hand
     for(size_t i=0;i<config_.weapons.size();++i){a.storedAmmo[i]=config_.weapons[i].magazine;a.storedReserve[i]=config_.weapons[i].reserve;}
-    a.ammo=a.storedAmmo[0];a.reserve=a.storedReserve[0];
+    a.ammo=a.storedAmmo[a.weaponIndex];a.reserve=a.storedReserve[a.weaponIndex];
     if(config_.systems.enabled)a.bag={{1,2},{3,2},{4,2},{5,2}};
 }
 // ---------------------------------------------------------------- ECS accessors
@@ -635,7 +649,7 @@ void ActorHost::tick(Simulation& sim) {
         // Generic ECS hosts and the actor host share the same reload algorithm.
         lib::mechanics::WeaponStateComponent reloadWeapon{a.ammo,a.nextFire};
         lib::mechanics::WeaponReloadComponent reloadState{a.reserve,capacity,weapon.reloadTicks,a.reloadUntil};
-        lib::mechanics::stepWeaponReload(reloadWeapon,reloadState,sim.tick(),(input.buttons&Reload)!=0);
+        lib::mechanics::stepWeaponReload(reloadWeapon,reloadState,sim.tick(),(input.buttons&Reload)!=0&&(a.owned&(1u<<a.weaponIndex)));
         a.ammo=reloadWeapon.ammo;
         a.reserve=reloadState.reserve;
         a.reloadUntil=reloadState.finishesAt;
