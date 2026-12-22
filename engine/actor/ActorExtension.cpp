@@ -91,6 +91,15 @@ void ActorHost::setupExtensions(Simulation& sim,const Json& rules,const Json& ma
     sim.addStateRestoredHook([this](Simulation& s){syncExtensionCollision(s);});
 }
 void ActorHost::tickExtensions(Simulation& sim) {
+    // Hook 4: commands consumed from the characters' stored inputs earlier in this tick, before any extension tick.
+    auto pending=std::move(pendingCommands_);pendingCommands_.clear();
+    for(const auto& p:pending){
+        bool accepted=false;
+        for(auto& e:extensions_)if(e.onCommand&&std::find(e.commands.begin(),e.commands.end(),p.id)!=e.commands.end()){
+            accepted=true;ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.onCommand(ctx,p.slot,p.id,p.arg);
+        }
+        if(!accepted)++droppedCommands_;
+    }
     for(auto& e:extensions_)if(e.tick){ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.tick(ctx);}
     syncExtensionCollision(sim);
 }

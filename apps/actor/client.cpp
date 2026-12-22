@@ -220,6 +220,7 @@ struct App {
     render::CameraShoulder shoulder;
     uint32_t shoulderLife=0;
     net::authority::Snapshot previousSnapshot,received;uint32_t lastSnapshotTick=0;double snapshotAge=0;
+    std::vector<int> framePresses;   // platform::Key values pressed since the last frame (ActorClientExtension::input)
     std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
     bool extensionActive(const std::string& name) const {return std::find(activeExtensions.begin(),activeExtensions.end(),name)!=activeExtensions.end();}
 
@@ -873,6 +874,7 @@ struct App {
             fireHeld=fireQueued=jumpQueued=aimHeld=false;input.buttons=0;
             return;
         }
+        if(e.type==E::KeyDown&&!e.repeat&&!settingsOpen&&e.key!=K::Unknown&&framePresses.size()<16)framePresses.push_back(int(e.key));
         if(settingsOpen) {
             if(rebindMapping && e.type==E::KeyDown && !e.repeat) {
                 if(e.key==K::Escape){rebindMapping=0;rebindContext.clear();}
@@ -975,11 +977,19 @@ struct App {
                 const float scaled=float(std::min(dt,0.25))*pxPerSecond;
                 look.motion(stick->value.x*scaled,stick->value.y*scaled,aimHeld);
             }
+            // Hook 4: extension commands for this frame's input (ActorClientExtension::input).
+            for(const auto& e:actor::actorClientExtensions())if(e.input&&extensionActive(e.name)) {
+                actor::ClientInputContext ic;ic.dt=float(std::min(dt,0.25));ic.tick=client->snapshot().tick;ic.slot=client->predicted().slot;
+                ic.keyPressed=[&](int key){return std::find(framePresses.begin(),framePresses.end(),key)!=framePresses.end();};
+                e.input(ic);
+                if(ic.sent){input.action=actor::Action::Extension;input.argument=ic.packed;}
+            }
         }else{
             inputAdapter.focusLost();
             input.buttons=0;input.action=actor::Action::None;
             fireHeld=fireQueued=jumpQueued=aimHeld=false;
         }
+        framePresses.clear();
         auto held=[&](const char* name){const auto* state=actions.state(name);return state&&state->active;};
         if (fixedSteps) accumulated=double(*fixedSteps)/config.tickRate;
         else accumulated+=std::min(dt,0.25);

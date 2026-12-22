@@ -1,7 +1,7 @@
 // Actor host extension hooks (engine/actor/ActorExtension.h): setup boxes, tick-time removal, hash, save / rollback, nav.
 // The test extension builds a closed 8 m room (4 walls, one doorway on +Z filled by a door box), declares it as a nav region
 // and removes the door at map testRoom.openAt. Its state is one World resource, hashed and saved by the extension.
-struct TestRoomState { uint32_t doorId=0;bool open=false;uint32_t counter=0; };   // counter: +1 every 10 ticks up to 8, replicated as extension record 1
+struct TestRoomState { uint32_t doorId=0;bool open=false;uint32_t counter=0;bool pinned=false; };   // counter: +1 every 10 ticks up to 8, replicated as extension record 1
 Vec3 roomAt(double x,double y,double z){return {Real::fromRatio(int64_t(x*100),100),Real::fromRatio(int64_t(y*100),100),Real::fromRatio(int64_t(z*100),100)};}
 void testRoomSetup(actor::ActorSetupContext& c) {
     const auto& block=c.map["testRoom"];
@@ -18,17 +18,26 @@ void testRoomSetup(actor::ActorSetupContext& c) {
 }
 void testRoomTick(actor::ActorTickContext& c) {
     auto* s=c.sim.world().resource<TestRoomState>();
-    if(c.tick()>0&&c.tick()%10==0&&s->counter<8)++s->counter;
+    if(c.tick()>0&&c.tick()%10==0&&s->counter<8&&!s->pinned)++s->counter;
     if(!s->open&&c.tick()>=uint32_t(c.map["testRoom"].getInt("openAt",40))){CHECK(c.removeBox(s->doorId));CHECK(!c.removeBox(s->doorId));s->open=true;(void)c.rng().next();CHECK(!c.declareNavRegion({},{}));}
+}
+// Hook 4. 1: toggle door (open it), 2: set counter to arg (pins it), 3: counter += arg (pins it; not idempotent, so it shows double delivery).
+std::vector<std::array<uint32_t,3>> commandLog;   // slot, id, arg of every delivered command
+void testRoomCommand(actor::ActorExtensionContext& c,uint8_t slot,uint16_t id,uint16_t arg) {
+    auto* s=c.sim.world().resource<TestRoomState>();
+    commandLog.push_back({slot,id,arg});(void)c.rng().next();
+    if(id==1&&!s->open){CHECK(c.removeBox(s->doorId));s->open=true;}
+    else if(id==2){s->counter=arg;s->pinned=true;}
+    else if(id==3){s->counter+=arg;s->pinned=true;}
 }
 actor::ActorExtension testRoomExtension() {
     actor::ActorExtension e;e.name="test.room";
     e.wants=[](const Json&,const Json& map){return map["testRoom"].isObject();};
     e.access=[]{SystemAccess a;a.writeResource<TestRoomState>();return a;};
-    e.setup=testRoomSetup;e.tick=testRoomTick;
-    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<TestRoomState>();h.u32(s->doorId);h.u32(s->open);h.u32(s->counter);};
-    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<TestRoomState>();a(s.doorId,s.open,s.counter);};
-    e.load=[](Simulation& sim,Archive& a){TestRoomState s;a(s.doorId,s.open,s.counter);if(!a.ok())return false;sim.world().setResource<TestRoomState>(s);return true;};
+    e.setup=testRoomSetup;e.tick=testRoomTick;e.commands={1,2,3};e.onCommand=testRoomCommand;
+    e.hashState=[](const Simulation& sim,Hasher& h){const auto* s=sim.world().resourceConst<TestRoomState>();h.u32(s->doorId);h.u32(s->open);h.u32(s->counter);h.u32(s->pinned);};
+    e.save=[](const Simulation& sim,Archive& a){auto s=*sim.world().resourceConst<TestRoomState>();a(s.doorId,s.open,s.counter,s.pinned);};
+    e.load=[](Simulation& sim,Archive& a){TestRoomState s;a(s.doorId,s.open,s.counter,s.pinned);if(!a.ok())return false;sim.world().setResource<TestRoomState>(s);return true;};
     e.encodeRecords=[](const Simulation& sim,actor::ActorRecordSink& sink){
         const auto* s=sim.world().resourceConst<TestRoomState>();
         std::string counter;Archive a(&counter);uint32_t value=s->counter;a(value);
@@ -111,6 +120,79 @@ void extensionReplication() {
     {Archive a(lateRecords[0].bytes);uint32_t v=0;a(v);CHECK(a.ok()&&v==8);}
     std::puts("actor extension replication passed");
 }
+// Hook 4: commands in the input stream (Input.action=Extension, argument=commandId<<16|arg16).
+void command(Simulation& sim,uint8_t slot,uint16_t id,uint16_t arg){
+    actor::Input in;in.sequence=sim.tick()+1;in.viewTick=sim.tick();in.action=actor::Action::Extension;in.argument=actor::packExtensionCommand(id,arg);
+    auto c=actor::command(slot,in);c.tick=sim.tick();sim.inject(c);
+}
+void idle(Simulation& sim,uint8_t slot){drive(sim,slot,Real::fromRatio(1,2),0);}
+void extensionCommands() {
+    auto rules=roomRules();
+    auto map=roomMap(R"({"openAt":100000})",R"([{"team":1},{"team":2}])","[[0,0.01,8],[-30,0.01,-30]]");
+    // Every run steps `ticks`; `send(tick)` may add a command for slot 1 instead of the plain idle input.
+    auto run=[&](uint32_t ticks,auto&& send){
+        auto s=simulation(rules,map);
+        for(uint32_t i=0;i<ticks;++i){if(!send(*s,i))idle(*s,1);s->step();}
+        return s;
+    };
+    auto plain=run(20,[](Simulation&,uint32_t){return false;});
+    const auto doorId=plain->world().resourceConst<TestRoomState>()->doorId;
+    // Unknown id and a slot without a character change nothing (identical to the run that sent plain inputs).
+    commandLog.clear();
+    auto unknown=run(20,[](Simulation& s,uint32_t i){if(i==5){command(s,1,999,3);return true;}return false;});
+    CHECK(unknown->checksum()==plain->checksum()&&commandLog.empty()&&actor::host(*unknown).droppedExtensionCommands()==1);
+    auto ghost=run(20,[](Simulation& s,uint32_t i){if(i==5){command(s,5,1,0);}return false;});
+    CHECK(ghost->checksum()==plain->checksum()&&commandLog.empty());
+    // Command 1 opens the door at that very tick; the state hash changes.
+    auto opened=run(20,[](Simulation& s,uint32_t i){if(i==5){command(s,1,1,0);return true;}return false;});
+    CHECK(!actor::host(*opened).collision().colliders().contains(doorId)&&opened->world().resourceConst<TestRoomState>()->open);
+    CHECK(opened->checksum()!=plain->checksum()&&commandLog.size()==1&&commandLog[0][0]==1&&commandLog[0][1]==1&&commandLog[0][2]==0);
+    {auto s=simulation(rules,map);for(uint32_t i=0;i<5;++i){idle(*s,1);s->step();}
+     CHECK(actor::host(*s).collision().colliders().contains(doorId));
+     command(*s,1,1,0);s->step();CHECK(!actor::host(*s).collision().colliders().contains(doorId));}   // gone after the tick that applied it
+    // Command 2 with arg 7 sets the counter record's source (pinned against the tick's own +1).
+    auto set=run(40,[](Simulation& s,uint32_t i){if(i==3){command(s,1,2,7);return true;}return false;});
+    CHECK(set->world().resourceConst<TestRoomState>()->counter==7&&actor::host(*set).droppedExtensionCommands()==0);
+    // Exactly once: the same input stream resimulated from a saved state, from a serialized state and after a rollback.
+    auto stream=[](Simulation& s,uint32_t at){   // commands 3 at ticks 12 and 15 (counter += 5 each), one door command
+        if(at==12||at==15){command(s,1,3,5);return true;}
+        if(at==18){command(s,1,1,0);return true;}
+        return false;
+    };
+    auto straight=simulation(rules,map);SimSnapshot snap;std::string saved;
+    for(uint32_t i=0;i<40;++i){
+        if(i==10){straight->saveState(snap);saved=straight->serialize();}
+        if(!stream(*straight,i))idle(*straight,1);straight->step();
+    }
+    const auto target=straight->checksum();
+    CHECK(straight->world().resourceConst<TestRoomState>()->counter==11);   // 1 (the tick-10 increment before the first command) + 2 x 5, not doubled by anything
+    CHECK(straight->world().resourceConst<TestRoomState>()->open);
+    auto resim=[&](Simulation& s){for(uint32_t i=10;i<40;++i){if(!stream(s,i))idle(s,1);s.step();}};
+    commandLog.clear();
+    straight->loadState(snap);CHECK(straight->tick()==10&&actor::host(*straight).collision().colliders().contains(doorId));
+    resim(*straight);CHECK(straight->checksum()==target&&commandLog.size()==3&&straight->world().resourceConst<TestRoomState>()->counter==11);
+    auto restored=simulation(rules,map);CHECK(restored->deserialize(saved)&&restored->tick()==10);
+    resim(*restored);CHECK(restored->checksum()==target);
+    // Over the authority protocol: a client command reaches the server extension; the door and the counter reach the client.
+    auto pair=net::makeLoopbackPair({30,8,44});
+    net::authority::Server server(rules,map);CHECK(server.attach(1,std::move(pair.first)));net::authority::Client client(rules,map,std::move(pair.second));
+    std::vector<net::authority::Client::ExtensionRecord> got;uint64_t now=0;int sent=0;
+    for(;now<3000;now+=5){
+        client.poll(now);server.poll(now);
+        for(auto& r:client.takeExtensionRecords())got.push_back(std::move(r));
+        if(now%20==0){
+            actor::Input i;
+            if(client.ready()&&server.simulation().tick()>30&&sent==0){i.action=actor::Action::Extension;i.argument=actor::packExtensionCommand(2,7);sent=1;}
+            else if(sent==1&&client.ready()){i.action=actor::Action::Extension;i.argument=actor::packExtensionCommand(1,0);sent=2;}
+            client.submit(i);server.step();
+        }
+    }
+    CHECK(sent==2&&server.simulation().world().resourceConst<TestRoomState>()->open);
+    CHECK(!client.collision().colliders().contains(doorId)&&client.extensionTable().boxes.size()==6);
+    int64_t last=-1;for(const auto& r:got)if(r.id==1){Archive a(r.bytes);uint32_t v=0;a(v);CHECK(a.ok());last=v;}
+    CHECK(last==7);
+    std::puts("actor extension commands passed");
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -189,5 +271,6 @@ void actorExtensions() {
     auto botB=simulation(rules,botMap);CHECK(botB->deserialize(botBytes));for(int i=0;i<150;++i)botB->step();
     CHECK(botB->checksum()==botA->checksum()&&character(*botB,2).pos==character(*botA,2).pos);
     extensionReplication();
+    extensionCommands();
     std::puts("actor extension hooks passed");
 }

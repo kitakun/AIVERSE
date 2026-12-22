@@ -3,7 +3,10 @@
 #include "engine/core/Archive.h"
 #include "engine/sim/ProjectileProgram.h"
 namespace aiverse::actor {
-enum class Action:uint8_t { None, Frag, Smoke, Flash, Heal, Interact, Drop, Buy, Plant, Attach, Vault };
+enum class Action:uint8_t { None, Frag, Smoke, Flash, Heal, Interact, Drop, Buy, Plant, Attach, Vault,
+    // Project extension command (hook 4, ActorExtension.h): argument = commandId<<16 | arg16. Never touches the body; the host
+    // consumes it at the tick boundary, so it never reaches action() and is never an activeAction.
+    Extension=64 };
 enum class ItemKind:int32_t { Medkit=1,Armor,Frag,Smoke,Flash,Scope,Suppressor,Magazine,Ammo };
 struct Item { int32_t type=0,count=0; bool operator==(const Item&)const=default; };
 inline void io(Archive& ar,Item& v){ar(v.type,v.count);}

@@ -9,11 +9,15 @@
 //   draw      once per frame while the scene is staged: world-space boxes.
 //   camera    once per frame after the engine camera is built; return true after changing ctx.camera.
 //   hud       once per frame inside the HUD window: text lines.
+//   input     once per frame, before the frame's input is packed (hook 4): ctx.command(id,arg) sends a command to the server
+//             extension (ActorExtension::onCommand). One command per frame; a second call in the same frame replaces the first
+//             (logged once per process). The client never runs the command itself; its effect arrives through hook 3.
 #include "engine/render/CameraBehavior.h"
 #include "engine/mechanics/world/SpatialWorld.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <span>
 #include <string>
@@ -54,12 +58,29 @@ struct ClientHudContext {
     Vec3 observer{};
     std::function<void(const std::string&)> line;   // one HUD text line
 };
+struct ClientInputContext {
+    float dt=0;uint32_t tick=0;uint8_t slot=0;
+    // True once for each fresh press of platform::Key `key` (cast to int) since the previous frame; false while the settings
+    // window is open or the game is not being played.
+    std::function<bool(int key)> keyPressed;
+    bool pressed(int key) const {return keyPressed&&keyPressed(key);}
+    // Sends command `commandId` with a 16-bit argument in this frame's input (Input.action=Extension,
+    // Input.argument=commandId<<16|arg).
+    void command(uint16_t commandId,uint16_t arg=0){
+        if(sent&&!warned){warned=true;std::fprintf(stderr,"actor client extension: more than one command in a frame, the last one wins\n");}
+        sent=true;packed=uint32_t(commandId)<<16|arg;
+    }
+    bool sent=false;uint32_t packed=0;   // read by the client after the hook ran
+private:
+    inline static bool warned=false;
+};
 struct ActorClientExtension {
     std::string name;                                                              // the server ActorExtension this presents
     std::function<void(uint16_t id,std::span<const uint8_t> bytes,uint32_t tick)> onRecord;
     std::function<void(ClientDrawContext&)> draw;
     std::function<bool(ClientCameraContext&)> camera;
     std::function<void(ClientHudContext&)> hud;
+    std::function<void(ClientInputContext&)> input;
 };
 namespace detail { inline std::vector<ActorClientExtension>& clientExtensionRegistry(){static std::vector<ActorClientExtension> r;return r;} }
 // Replaces a registration of the same name. Register before the client starts.

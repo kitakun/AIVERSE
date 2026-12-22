@@ -5,6 +5,7 @@
 // runs every extension whose wants(rules,map) is true, in ascending name order:
 //   setup  once, after map colliders and generated buildings exist and before spawns, bots and navmeshes are built
 //   tick   once per authoritative tick, after the "actor" system, at the tick boundary (no actor system is iterating)
+//   onCommand  player commands (hook 4, below), delivered at the same tick boundary just before every extension's tick
 // Extension state is ECS data: a World resource (or components) owned by the extension. The host takes part in
 // hashState / serializeState / rollback by calling the extension's hashState / save / load. Collision changed through
 // the context lives in the World resource ActorExtensionBoxes (hashed, saved, rolled back with the World); the host's
@@ -95,7 +96,17 @@ struct ActorExtension {
     std::function<void(const Simulation&,Archive&)> save;               // writes the extension state, nothing else
     std::function<bool(Simulation&,Archive&)> load;                     // reads exactly what save wrote
     std::function<void(const Simulation&,ActorRecordSink&)> encodeRecords;   // state for clients (see ActorClientExtension.h); read-only
+    // Hook 4: commands from players. A player sends Input{action=Action::Extension, argument=commandId<<16|arg16}
+    // (one per input, so one per tick at most). The server drops an id no active extension lists in `commands`, a command
+    // of a slot without a living character, and any malformed input; nothing reaches an extension otherwise. Delivery is at
+    // the tick boundary of the tick that applied the input, before any extension `tick`, in slot order then extension name order;
+    // the command is consumed from the character's stored input, so it is applied exactly once under rollback and resimulation.
+    // Clients never run onCommand: their prediction ignores the action, and the effect arrives through hook 3.
+    // onCommand runs in the tick context (addBox / removeBox / rng / sim); declare World writes in `access`.
+    std::vector<uint16_t> commands;
+    std::function<void(ActorExtensionContext&,uint8_t slot,uint16_t commandId,uint16_t arg)> onCommand;
 };
+constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.
 void registerActorExtension(ActorExtension);
 struct ActorExtensionRegistrar { explicit ActorExtensionRegistrar(ActorExtension e) { registerActorExtension(std::move(e)); } };

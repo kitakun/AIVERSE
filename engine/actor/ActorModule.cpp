@@ -541,8 +541,14 @@ void ActorHost::tick(Simulation& sim) {
     const World& view=sim.world();
     const size_t count=characterCount(sim);
     if(config_.simulationLod.enabled)sim.world().setResource<world::SimulationLodDiagnostics>(world::SimulationLodDiagnostics{sim.tick()});
+    pendingCommands_.clear();
     for(size_t index=1;index<=count;++index) {
         auto a=character(sim,uint8_t(index));
+        if(a.input.action==Action::Extension) {   // hook 4: consumed here exactly once; never reaches the actor systems or the motor
+            const uint32_t argument=a.input.argument;a.input.action=Action::None;a.input.argument=0;
+            if(!extensions_.empty()&&a.health>0)pendingCommands_.push_back({a.slot,uint16_t(argument>>16),uint16_t(argument&0xFFFF)});
+            else ++droppedCommands_;
+        }
         if(a.health<=0) {
             if(config_.mode=="deathmatch"&&sim.tick()>=a.respawnAt) {
                 CharacterSnapshot fresh;fresh.slot=a.slot;fresh.team=a.team;fresh.kills=a.kills;fresh.lastSequence=a.lastSequence;

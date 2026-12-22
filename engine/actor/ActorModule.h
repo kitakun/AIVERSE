@@ -132,6 +132,7 @@ public:
     uint32_t minimumSaveVersion(const Simulation&) const;
     int result(Simulation& sim) { return state(sim).winner; }
     const Config& config() const { return config_; }
+    uint64_t droppedExtensionCommands() const { return droppedCommands_; }   // diagnostic counter, not simulation state
     // Runtime-only storage audit and content-specific portable validation.
     static std::vector<uint32_t> portableDerivedResourceTypes();
     bool validatePortableWorld(const World&,uint32_t tick)const;
@@ -318,6 +319,9 @@ private:
     friend class ActorExtensionContext;
     void setupExtensions(Simulation&,const Json& rules,const Json& map);
     void tickExtensions(Simulation&);
+    struct PendingExtensionCommand{uint8_t slot;uint16_t id,arg;};
+    std::vector<PendingExtensionCommand> pendingCommands_;   // consumed from the characters' inputs in tick(), delivered in tickExtensions() of the same tick; empty between ticks
+    uint64_t droppedCommands_=0;                              // diagnostic only (not state): commands no extension accepted
     void hashExtensions(const Simulation&,Hasher&) const;
     bool serializeExtensions(Simulation&,Archive&);
     void syncExtensionCollision(Simulation&);   // SpatialWorld := ActorExtensionBoxes, then rebuild derived navigation when collision changed
