@@ -12,6 +12,9 @@
 #include "engine/roads/RoadView.h"
 #include "engine/net/Udp.h"
 #include "engine/net/WebSocket.h"
+#ifndef __EMSCRIPTEN__
+#include "engine/net/LanDiscovery.h"
+#endif
 #include "engine/platform/Platform.h"
 #include "engine/platform/GraphicsSettings.h"
 #include "apps/client/HostBoot.h"
@@ -62,6 +65,9 @@ using namespace aiverse;
 namespace ein = aiverse::lib::gameplay::inputflow;
 namespace {
 render::float3 visual(Vec3 v){return {float(v.x.toDouble()),float(v.y.toDouble()),float(v.z.toDouble())};}
+struct App;
+void openLocalAuthority(App& app);
+void connectRemote(App& app,const std::string& connect,const std::string& sessionTokenFile);
 struct App {
     Json rules,map;actor::Config config;
     Json hapticsBlock;   // game.json "haptics" (engine/platform/HapticsData.h)
@@ -69,6 +75,15 @@ struct App {
     std::unique_ptr<net::authority::Client> client;
 #ifndef __EMSCRIPTEN__
     net::UdpListener udp;net::WsListener ws;
+    // --lan (hook 8, desktop only): browse the LAN, join the first accepting host, else host and advertise. See engine/actor/ActorClientExtension.h.
+    struct Lan {
+        bool searching=false,advertising=false;
+        std::string game,debugLabel,label;bool debugLabelSet=false;
+        uint16_t port=27100;uint32_t waitMs=3000;uint64_t startedAt=0,nextLabelAt=0;
+        std::map<std::string,uint64_t> firstSeen;
+        net::LanDiscovery discovery;
+        std::string status;int shownPlayers=-1;
+    } lan;
 #endif
     struct RotatedBox{Vec3 center{},half{};Real yaw{};};
     std::vector<RotatedBox> rotatedBoxes;   // map colliders with "yaw": drawn as oriented boxes (collision holds their triangles)
@@ -1041,6 +1056,66 @@ struct App {
         if(platform::pointerLocked()||e.type==E::KeyUp||e.type==E::MouseUp)
             inputAdapter.onEvent(e);
     }
+#ifndef __EMSCRIPTEN__
+    // The listen server, as --listen starts it (also used by --lan when nobody else is hosting).
+    void startListening() {
+        openLocalAuthority(*this);
+        if(!udp.open(lan.port)||!ws.open(uint16_t(lan.port+1)))throw std::runtime_error("cannot open listen server");
+        listen=true;
+    }
+    void lanSearchFrame(gfx::Device& device,double dt,uint64_t now) {
+        if(!lan.startedAt){
+            lan.startedAt=now;
+            if(!lan.discovery.browse(lan.game))std::fprintf(stderr,"[actor client] lan: cannot browse the network, hosting instead\n");
+            else std::fprintf(stderr,"[actor client] lan: searching for a game (%u ms)\n",lan.waitMs);
+        }
+        lan.discovery.update(now);
+        for(const auto& [address,host]:lan.discovery.hosts())lan.firstSeen.emplace(address,now);
+        if(now-lan.startedAt>=lan.waitMs){
+            std::vector<actor::LanHostCandidate> candidates;
+            for(const auto& [address,host]:lan.discovery.hosts()){
+                candidates.push_back({address,host.label,lan.firstSeen[address]});
+                std::fprintf(stderr,"[actor client] lan: host %s label \"%s\"%s\n",address.c_str(),host.label.c_str(),actor::lanAcceptsLabel(host.label)?"":" (skipped)");
+            }
+            lan.discovery.close();lan.searching=false;
+            if(const auto chosen=actor::chooseLanHost(candidates)){
+                std::fprintf(stderr,"[actor client] lan: joining udp://%s\n",chosen->c_str());
+                lan.status="LAN: joined "+*chosen;
+                connectRemote(*this,"udp://"+*chosen,{});
+            } else {
+                startListening();
+                std::fprintf(stderr,"[actor client] lan: no open game found, hosting on udp %u\n",unsigned(lan.port));
+                lanHostUpdate(now);
+            }
+            return;   // the next frame is the first real one
+        }
+        device.beginFrame(platform::framebufferWidth(),platform::framebufferHeight());
+        gui.newFrame(dt);
+        ImGui::SetNextWindowPos({16,16});ImGui::SetNextWindowBgAlpha(0.65f);
+        ImGui::Begin("##lan",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoInputs);
+        ImGui::TextUnformatted("Searching for a game...");ImGui::End();
+        gfx::PassDesc pass;pass.clearColor[0]=0.2f;pass.clearColor[1]=0.28f;pass.clearColor[2]=0.36f;
+        device.beginPass(pass);gui.render();device.endPass();device.endFrame();
+    }
+    // While hosting under --lan: re-evaluate the label once a second and keep the advertisement in step; answer queries every frame.
+    void lanHostUpdate(uint64_t now) {
+        if(now>=lan.nextLabelAt){
+            lan.nextLabelAt=now+1000;
+            const auto label=lan.debugLabelSet?lan.debugLabel:actor::lanLabelNow();
+            if(label.empty()){if(lan.advertising){lan.discovery.close();lan.advertising=false;lan.label.clear();std::fprintf(stderr,"[actor client] lan: stopped advertising\n");}}
+            else if(!lan.advertising||label!=lan.label){
+                lan.advertising=lan.discovery.advertise(lan.game,label,lan.port);lan.label=label;
+                std::fprintf(stderr,lan.advertising?"[actor client] lan: advertising \"%s\" on udp %u\n":"[actor client] lan: cannot advertise (\"%s\", udp %u)\n",label.c_str(),unsigned(lan.port));
+            }
+        }
+        lan.discovery.update(now);
+        if(server){
+            int players=0;for(size_t i=1;i<=map["players"].size();++i)if(server->occupied(uint8_t(i)))++players;
+            if(players!=lan.shownPlayers){lan.shownPlayers=players;std::fprintf(stderr,"[actor client] lan: hosting, %d player(s)\n",players);}
+            lan.status="LAN: hosting \""+lan.label+"\", "+std::to_string(players)+" player(s)";
+        }
+    }
+#endif
     void frame(gfx::Device& device,double dt, std::optional<unsigned> fixedSteps = {}) {
         const auto frameStarted=terraweave::HorizonFrameTimingBridge::Clock::now();
         // Shader variants invalidated by quality/instance changes belong
@@ -1053,6 +1128,8 @@ struct App {
             renderer.pollPendingModelPipelineJobs();
         const auto now=net::nowMs();
 #ifndef __EMSCRIPTEN__
+        if(lan.searching){lanSearchFrame(device,dt,now);return;}
+        if(listen&&!lan.game.empty())lanHostUpdate(now);
         if(listen) {
             auto admit=[&](auto connections){for(auto& conn:connections){uint8_t slot=0;for(size_t i=2;i<=map["players"].size();++i)if(!server->occupied(uint8_t(i))){slot=uint8_t(i);break;}if(slot)server->attach(slot,std::move(conn));else conn->close();}};
             admit(udp.poll(now));admit(ws.poll(now));
@@ -1603,6 +1680,9 @@ struct App {
         }   // !client->snapshot().race.enabled
         ImGui::PushTextWrapPos(580);ImGui::TextUnformatted(lang.tr(!client->ready()?"actor.connecting":client->snapshot().race.enabled?"race.controls":"actor.controls").c_str());ImGui::PopTextWrapPos();
         if(!client->connected())ImGui::TextUnformatted(lang.tr("actor.disconnected").c_str());
+#ifndef __EMSCRIPTEN__
+        if(!lan.status.empty())ImGui::TextUnformatted(lan.status.c_str());
+#endif
         if(client->snapshot().winner)ImGui::TextUnformatted(lang.tr("actor.finished").c_str());
         if(characterModel && characterAnimationStatsEnabled) {
             ImGui::Text("MotionWeave: %s (%zu visible)",
@@ -1688,6 +1768,9 @@ struct App {
         if(streamedScene)streamedScene->shutdown(device);
         localTraversal={};traversalLife=0;
         server.reset();client.reset();
+#ifndef __EMSCRIPTEN__
+        lan.discovery.close();
+#endif
         staticGeometry.shutdown(device);
         if(hasRoads)roads.shutdown(device);
         platform::setPointerLock(false);
@@ -1713,6 +1796,12 @@ void openLocalAuthority(App& app) {
     auto pair=net::makeLoopbackPair();
     app.server->attach(1,std::move(pair.first));
     app.client=std::make_unique<net::authority::Client>(app.rules,app.map,std::move(pair.second),app.contentReader);
+}
+// The one way a client joins a server (--connect and --lan alike).
+void connectRemote(App& app,const std::string& connect,const std::string& sessionTokenFile) {
+    auto conn=net::connectTo(connect);if(!conn)throw std::runtime_error("invalid server address");
+    if(!sessionTokenFile.empty()){std::ifstream tokenFile(sessionTokenFile);std::string token;std::getline(tokenFile,token);if(!tokenFile||!aiverse::lib::session::detail::tokenValid(token))throw std::runtime_error("invalid session token file");conn=std::make_unique<aiverse::lib::session::ClientAdmission>(std::move(conn),std::move(token));}
+    app.client=std::make_unique<net::authority::Client>(app.rules,app.map,std::move(conn),app.contentReader);
 }
 struct ActorViewScope {
     platform::HostedView* previous=platform::hostedView();
@@ -1788,22 +1877,38 @@ std::unique_ptr<client::HostedActorClient> client::HostedActorClient::open(gfx::
 int actorClientMain(int argc,char** argv) {
     try {
         App app;auto engineRoot=platform::resolveEngineDir(AIVERSE_SOURCE_DIR,argv[0]);
-        size_t mapIndex=0;
+        size_t mapIndex=0;bool lanMode=false;
         std::string graphics;   // --gfx vulkan|gl (GraphicsSettings.h; AIVERSE_GFX wins)
         std::string sessionTokenFile;std::string project=aiverse::platform::templatesDir(engineRoot)+"/fps_training",connect;
-        for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--connect udp://host:27100 | --listen] [--session-token-file FILE] [--gfx vulkan|gl]");}
+        for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;
+#ifndef __EMSCRIPTEN__
+            else if(arg=="--lan")lanMode=true;
+            else if(arg=="--lan-wait-ms"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>7||v.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid --lan-wait-ms");app.lan.waitMs=uint32_t(std::stoul(v));}
+            else if(arg=="--port"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>5||v.find_first_not_of("0123456789")!=std::string::npos||std::stoul(v)<1||std::stoul(v)>65534)throw std::runtime_error("Invalid --port");app.lan.port=uint16_t(std::stoul(v));}
+            else if(arg=="--lan-label"&&i+1<argc){app.lan.debugLabel=argv[++i];app.lan.debugLabelSet=true;}   // hidden: test the label rules by hand
+#else
+            else if(arg=="--lan"||arg=="--lan-wait-ms"||arg=="--lan-label")throw std::runtime_error("--lan is not available in the browser: join by address");
+#endif
+            else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--connect udp://host:27100 | --listen | --lan [--lan-wait-ms N]] [--port N] [--session-token-file FILE] [--gfx vulkan|gl]");}
         project=std::filesystem::absolute(project).string();
         std::filesystem::current_path(engineRoot);
         if(!sessionTokenFile.empty()&&(app.listen||connect.empty()))throw std::runtime_error("session token requires --connect");
+        if(!connect.empty())lanMode=false;   // an explicit address wins over --lan
+        if(lanMode&&app.listen)throw std::runtime_error("choose --listen or --lan");
         if(app.listen&&!connect.empty())throw std::runtime_error("choose --listen or --connect");
         auto data=actor::readProject([&](const auto& file,auto& text){return platform::readContentFile(project+"/"+file,text);},mapIndex);
         configureProject(app,project,data);
-        if(connect.empty()) {
+        if(lanMode) {
+#ifndef __EMSCRIPTEN__
+            // Nothing is created yet: the first frames browse the LAN, then join a host or become one (App::lanSearchFrame).
+            app.lan.searching=true;app.lan.game=data.manifest.getStr("id");if(app.lan.game.empty())app.lan.game="aiverse.actor";
+#endif
+        } else if(connect.empty()) {
             openLocalAuthority(app);
 #ifndef __EMSCRIPTEN__
-            if(app.listen&&(!app.udp.open(27100)||!app.ws.open(27101)))throw std::runtime_error("cannot open listen server");
+            if(app.listen&&(!app.udp.open(app.lan.port)||!app.ws.open(uint16_t(app.lan.port+1))))throw std::runtime_error("cannot open listen server");
 #endif
-        } else {auto conn=net::connectTo(connect);if(!conn)throw std::runtime_error("invalid server address");if(!sessionTokenFile.empty()){std::ifstream tokenFile(sessionTokenFile);std::string token;std::getline(tokenFile,token);if(!tokenFile||!aiverse::lib::session::detail::tokenValid(token))throw std::runtime_error("invalid session token file");conn=std::make_unique<aiverse::lib::session::ClientAdmission>(std::move(conn),std::move(token));}app.client=std::make_unique<net::authority::Client>(app.rules,app.map,std::move(conn),app.contentReader);}
+        } else connectRemote(app,connect,sessionTokenFile);
         platform::AppConfig cfg;cfg.title="AIVERSE FPS";cfg.width=1280;cfg.height=720;
         // RHI backend: --gfx, else game.json "graphics" (same rules as apps/client/main.cpp).
         cfg.graphics=graphics;platform::applyGraphicsSettings(cfg,data.manifest["graphics"],platform::name());

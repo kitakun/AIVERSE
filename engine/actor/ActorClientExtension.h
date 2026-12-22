@@ -12,6 +12,8 @@
 //   input     once per frame, before the frame's input is packed (hook 4): ctx.command(id,arg) sends a command to the server
 //             extension (ActorExtension::onCommand). One command per frame; a second call in the same frame replaces the first
 //             (logged once per process). The client never runs the command itself; its effect arrives through hook 3.
+//   lanLabel / lanAccepts  LAN mode (hook 8, `--lan`): the label this client advertises while it hosts, and which advertised labels it
+//             will join (see lanLabelNow / lanAcceptsLabel / chooseLanHost below).
 #include "engine/render/CameraBehavior.h"
 #include "engine/mechanics/world/SpatialWorld.h"
 #include <algorithm>
@@ -19,8 +21,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 namespace aiverse::actor {
 // Positions are world fixed-point (Vec3); the renderer draws relative to `origin` (a 32 m cell) so large worlds stay precise.
@@ -81,6 +86,11 @@ struct ActorClientExtension {
     std::function<bool(ClientCameraContext&)> camera;
     std::function<void(ClientHudContext&)> hud;
     std::function<void(ClientInputContext&)> input;
+    // LAN mode (hook 8). lanLabel is asked about once a second while this client hosts; the string is advertised on the LAN
+    // (empty = stop advertising, nobody can find this host). lanAccepts decides whether a host's label is worth joining.
+    // Leave both empty for the engine defaults: the label "open", and a label is accepted when it is exactly "open".
+    std::function<std::string()> lanLabel;
+    std::function<bool(std::string_view label)> lanAccepts;
 };
 namespace detail { inline std::vector<ActorClientExtension>& clientExtensionRegistry(){static std::vector<ActorClientExtension> r;return r;} }
 // Replaces a registration of the same name. Register before the client starts.
@@ -91,5 +101,36 @@ inline void registerActorClientExtension(ActorClientExtension e) {
     std::sort(r.begin(),r.end(),[](const auto& a,const auto& b){return a.name<b.name;});
 }
 inline const std::vector<ActorClientExtension>& actorClientExtensions(){return detail::clientExtensionRegistry();}
+// The label to advertise: the first extension (by name) that provides lanLabel decides; none -> "open". Empty = do not advertise.
+inline std::string lanLabelNow() {
+    for(const auto& e:actorClientExtensions())if(e.lanLabel)return e.lanLabel();
+    return "open";
+}
+// A host's label is joinable when it is non-empty and every extension that provides lanAccepts accepts it; with none, only "open".
+inline bool lanAcceptsLabel(std::string_view label) {
+    if(label.empty())return false;
+    bool any=false;
+    for(const auto& e:actorClientExtensions())if(e.lanAccepts){any=true;if(!e.lanAccepts(label))return false;}
+    return any||label=="open";
+}
+// One host seen on the LAN: "ip:port" (what LanDiscovery::hosts() keys by), its advertised label, and when it was first seen (ms).
+struct LanHostCandidate { std::string address,label;uint64_t firstSeen=0; };
+// Deterministic pick among the hosts whose label `accepts` (default: lanAcceptsLabel): lowest address (IPv4 numerically, then port;
+// anything else by text), then earliest seen. Returns the chosen address, or nothing.
+inline std::optional<std::string> chooseLanHost(const std::vector<LanHostCandidate>& hosts,const std::function<bool(std::string_view)>& accepts={}) {
+    const auto key=[](const std::string& a){
+        unsigned o[4]{};unsigned port=0;char tail=0;
+        if(std::sscanf(a.c_str(),"%u.%u.%u.%u:%u%c",&o[0],&o[1],&o[2],&o[3],&port,&tail)==5&&o[0]<256&&o[1]<256&&o[2]<256&&o[3]<256)
+            return std::make_tuple(0,(uint64_t(o[0])<<24|o[1]<<16|o[2]<<8|o[3]),uint64_t(port),std::string());
+        return std::make_tuple(1,uint64_t(0),uint64_t(0),a);
+    };
+    const LanHostCandidate* best=nullptr;
+    for(const auto& h:hosts){
+        if(!(accepts?accepts(h.label):lanAcceptsLabel(h.label)))continue;
+        if(!best||key(h.address)<key(best->address)||(key(h.address)==key(best->address)&&h.firstSeen<best->firstSeen))best=&h;
+    }
+    if(!best)return std::nullopt;
+    return best->address;
+}
 struct ActorClientExtensionRegistrar { explicit ActorClientExtensionRegistrar(ActorClientExtension e){registerActorClientExtension(std::move(e));} };
 }

@@ -73,9 +73,16 @@ The first three binaries are under `<build>/engine/actor/`.
 <build>/AiverseGame --project templates/fps_arena --listen
 <build>/engine/actor/aiverse_actor_server --project templates/fps_arena --port 27100
 <build>/AiverseGame --project templates/fps_arena --connect udp://127.0.0.1:27100
+<build>/AiverseGame --project templates/fps_arena --lan [--lan-wait-ms 3000] [--port 27100]
 <build>/engine/actor/aiverse_actor_tests examples/actor/arena
 <build>/aiverse_headless --project templates/fps_arena --seed 3 --verify-restore-at 1 --verify-restore-ticks 20
 ```
+
+`--lan` (desktop only; the browser joins by address): browse the LAN for `--lan-wait-ms`, then join the first host whose label the
+project accepts, else start the `--listen` server (UDP `--port`, WebSocket `--port`+1) and advertise it with `net::LanDiscovery`.
+The pick is the lowest address (IPv4 numerically, then port), then earliest seen. `--connect` wins over `--lan`. A project sets
+the label with `ActorClientExtension::lanLabel` (empty = not advertised; default `"open"`, re-read once a second) and the labels it
+joins with `lanAccepts` (default: exactly `"open"`); see `engine/actor/ActorClientExtension.h`.
 
 Client and server require identical content and protocol. The current FPS save version is 9
 (gear and battle royale; versions 3, 6 and 7 still load); earlier experimental FPS saves and older peers
