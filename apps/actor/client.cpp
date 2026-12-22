@@ -48,6 +48,14 @@
 #include "imgui.h"
 #include "engine/audio/Audio.h"
 #include "engine/platform/EngineDir.h"
+#include "engine/ui/UiLayer.h"
+#include "engine/ui/UiLua.h"
+#include <RmlUi/Core.h>
+extern "C" {
+#include <lua.h>
+#include <lauxlib.h>
+#include <lualib.h>
+}
 #include <fstream>
 #include <unordered_map>
 #include <algorithm>
@@ -96,6 +104,18 @@ struct App {
     render::GeometryScene staticGeometry;
     roads::RoadView roads;bool hasRoads=false;   // map "roadNetwork": the shared spline road view (engine/roads, docs/roads.md)
     render::Renderer3D renderer;render::ImGuiLayer gui;render::Mesh cube;
+    // Hook 13: the project's own HUD. When the game ships ui/hud.rml it is drawn with RmlUi (+ Lua) over the scene and
+    // fed by the data model "hud" below; the ImGui status window is then a debug view (AIVERSE_ACTOR_DEBUG_HUD=1).
+    struct HudSlot { int key=0; Rml::String name; bool owned=false,current=false; };
+    struct HudModel {
+        int health=0,maxHealth=100,healthPercent=0,ammo=0,reserve=0;
+        bool armed=false,reloading=false,dead=false;
+        Rml::String weapon,status;
+        std::vector<HudSlot> slots;
+        std::vector<Rml::String> lines;   // ActorClientExtension::hud lines (e.g. the lobby portal countdown)
+    };
+    ui::UiLayer gameUi;lua_State* gameUiLua=nullptr;bool projectHud=false,debugHud=false;
+    HudModel hud;Rml::DataModelHandle hudHandle;
     fx::SpectraFxSceneHost fxScene;
     // Shared data-driven entity effects: rule per selector set, and the last
     // shot/hit counters per character life to turn them into cues.
@@ -217,6 +237,39 @@ struct App {
     std::map<uint8_t,std::pair<uint32_t,uint32_t>> weaponShotSeen; // slot -> life, shots
     std::map<uint8_t,float> weaponFlash;              // slot -> seconds of 3D muzzle flash left
     struct WeaponPose {render::mat4 world;render::float3 muzzle{},aim{0,0,1};};
+    // Hook 13: loads the project's ui/hud.rml when it exists. Engine UI files ("engine/...") come from engine/assets,
+    // everything else from the project folder.
+    void initProjectHud(gfx::Device& device) {
+        debugHud=[]{const char* e=std::getenv("AIVERSE_ACTOR_DEBUG_HUD");return e&&*e&&*e!='0';}();
+        std::string probe;
+        if(!platform::readContentFile(projectRoot+"/ui/hud.rml",probe))return;
+        ui::UiLayer::FileReader reader=[root=projectRoot](const std::string& path,std::string& out){
+            if(path.rfind("engine/",0)==0)return platform::readContentFile("engine/assets/"+path.substr(7),out)||platform::readContentFile(path,out);
+            return platform::readContentFile(root+"/"+path,out);
+        };
+        if(!gameUi.init(device,"fonts/ui.ttf",reader)){std::fprintf(stderr,"actor client: ui/hud.rml: UI layer init failed\n");return;}
+        gameUiLua=luaL_newstate();
+        ui::luaSandbox(gameUiLua,reader,{"ui/","engine/ui/lib/"});
+        gameUi.attachLua(gameUiLua);
+        gameUi.setTranslator([this](const std::string& key){return lang.tr(key);});
+        Rml::DataModelConstructor c=gameUi.context()->CreateDataModel("hud");
+        if(!c){std::fprintf(stderr,"actor client: ui/hud.rml: data model failed\n");return;}
+        if(auto slot=c.RegisterStruct<HudSlot>()){
+            slot.RegisterMember("key",&HudSlot::key);slot.RegisterMember("name",&HudSlot::name);
+            slot.RegisterMember("owned",&HudSlot::owned);slot.RegisterMember("current",&HudSlot::current);
+        }
+        c.RegisterArray<std::vector<HudSlot>>();
+        c.RegisterArray<std::vector<Rml::String>>();
+        c.Bind("health",&hud.health);c.Bind("maxHealth",&hud.maxHealth);c.Bind("healthPercent",&hud.healthPercent);
+        c.Bind("ammo",&hud.ammo);c.Bind("reserve",&hud.reserve);c.Bind("armed",&hud.armed);c.Bind("reloading",&hud.reloading);
+        c.Bind("dead",&hud.dead);c.Bind("weapon",&hud.weapon);c.Bind("status",&hud.status);
+        c.Bind("slots",&hud.slots);c.Bind("lines",&hud.lines);
+        hudHandle=c.GetModelHandle();
+        Rml::ElementDocument* document=gameUi.loadDocument("hud.rml");   // the project's ui/hud.rml (engine/ui/ has none)
+        if(!document){std::fprintf(stderr,"actor client: ui/hud.rml did not load\n");return;}
+        document->Show();
+        projectHud=true;
+    }
     void loadWeaponSocket() {
         const auto read=[](const Json& j,WeaponSocket& out) {
             if(!j.isObject())return;
@@ -593,6 +646,7 @@ struct App {
         loadAnimatedCharacter(device);
         loadWeaponSocket();
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/assets/lang"});
+        initProjectHud(device);   // after the language table: "@key" texts are translated while the document loads
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
         rotatedBoxes.clear();hiddenColliders.clear();mapHasRotatedBoxes=false;
@@ -1703,9 +1757,30 @@ struct App {
         genericSceneView.submitPackets(renderer,worldPackets);
         gfx::PassDesc pass;pass.clearColor[0]=0.2f;pass.clearColor[1]=0.28f;pass.clearColor[2]=0.36f;renderer.render(pass);
         if(fxOriginReady) fxScene.render(renderer.lighting,renderer.viewProj(),cam,&renderer);
+        const bool armed=(actor.owned&(1u<<actor.weaponIndex))!=0;   // false: fists (rules.actor.startWeapons, hook 10)
+        std::vector<std::string> extensionLines;
+        for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {
+            actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;
+            hc.line=[&extensionLines](const std::string& line){extensionLines.push_back(line);};
+            e.hud(hc);
+        }
+        if(projectHud) {   // hook 13: the data model of the project's ui/hud.rml
+            hud.health=std::max(0,int(actor.health));hud.maxHealth=100;hud.healthPercent=std::clamp(hud.health,0,100);
+            hud.armed=armed;hud.ammo=actor.ammo;hud.reserve=actor.reserve;hud.reloading=armed&&actor.reloadUntil!=0;hud.dead=actor.health<=0;
+            hud.weapon=armed?lang.tr(weapon.nameKey):Rml::String();
+            hud.status=!client->ready()?lang.tr("actor.connecting"):!client->connected()?lang.tr("actor.disconnected"):Rml::String();
+#ifndef __EMSCRIPTEN__
+            if(hud.status.empty())hud.status=lan.status;
+#endif
+            hud.slots.resize(std::min<size_t>(config.weapons.size(),8));
+            for(size_t i=0;i<hud.slots.size();++i)
+                hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),(actor.owned&(1u<<i))!=0,armed&&i==actor.weaponIndex};
+            hud.lines.assign(extensionLines.begin(),extensionLines.end());
+            hudHandle.DirtyAllVariables();
+        }
+        if(!projectHud||debugHud){   // ImGui status window: the HUD of projects without ui/hud.rml, else a debug view
         ImGui::SetNextWindowPos({16,16});ImGui::SetNextWindowBgAlpha(0.65f);
         ImGui::Begin("##fps",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoInputs);
-        const bool armed=(actor.owned&(1u<<actor.weaponIndex))!=0;   // false: fists (rules.actor.startWeapons, hook 10)
         auto text=armed?lang.tr("actor.status",i18n::Args().num("health",actor.health).num("ammo",actor.ammo).num("reserve",actor.reserve).num("tick",client->snapshot().tick))
                        :lang.tr("actor.statusUnarmed",i18n::Args().num("health",actor.health).num("tick",client->snapshot().tick));
         if(!client->snapshot().race.enabled)ImGui::TextUnformatted(text.c_str());   // a race shows its own HUD (engine/ui/RaceHud.h), no weapons
@@ -1754,12 +1829,9 @@ struct App {
             }
             if(config.mode=="bomb")ImGui::TextUnformatted(lang.tr("actor.round",i18n::Args().num("round",client->snapshot().round).num("a",client->snapshot().match.scoreA).num("b",client->snapshot().match.scoreB).num("bomb",client->snapshot().match.planted?std::max(0,int(client->snapshot().match.bombExplodes)-int(client->snapshot().tick))/int(config.tickRate):0)).c_str());
         }
-        for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {
-            actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;
-            hc.line=[](const std::string& line){ImGui::TextUnformatted(line.c_str());};
-            e.hud(hc);
-        }
+        for(const auto& line:extensionLines)ImGui::TextUnformatted(line.c_str());
         ImGui::End();
+        }   // !projectHud||debugHud
         drawInputSettings();
         auto* draw=ImGui::GetForegroundDrawList();float x=platform::windowWidth()/2,y=platform::windowHeight()/2;
         if(!ride){   // no crosshair and no weapon while racing at the wheel
@@ -1788,6 +1860,7 @@ struct App {
         }   // !ride
         actor::view::drawLastStandingHud(lang,client->snapshot(),actor,config);
         ui::drawRaceHud(lang,client->snapshot().race,client->snapshot().tick,config.tickRate);
+        if(projectHud){gameUi.update();gameUi.render();}   // hook 13: under the ImGui crosshair and debug windows
         gui.render();device.endPass();device.endFrame();
         horizonFrameTiming.finish(streamedScene.get(),frameStarted);
     }
@@ -1819,7 +1892,7 @@ struct App {
         staticGeometry.shutdown(device);
         if(hasRoads)roads.shutdown(device);
         platform::setPointerLock(false);
-        audio.shutdown();gui.shutdown();renderer.shutdown();
+        audio.shutdown();gameUi.shutdown();if(gameUiLua){lua_close(gameUiLua);gameUiLua=nullptr;}projectHud=false;gui.shutdown();renderer.shutdown();
         device.destroyBuffer(cube.vb);
         device.destroyBuffer(cube.ib);
         // gfx::Device is still alive: all known FPS device allocations have
