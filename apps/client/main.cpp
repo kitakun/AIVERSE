@@ -36,6 +36,61 @@ extern "C" {
 __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#pragma comment(lib, "advapi32.lib")
+#include <filesystem>
+
+namespace {
+// Some NVIDIA driver installs do not register their Vulkan driver with Windows (no VulkanDriverName on the display
+// adapter), so the Vulkan loader sees only the integrated GPU. When the driver file nv-vk64.json sits next to the
+// adapter's OpenGL driver, hand it to the loader for this process (VK_ADD_DRIVER_FILES). Nothing is changed when the
+// user already set a Vulkan driver variable or the driver is registered.
+std::wstring registryString(HKEY key, const wchar_t* name, bool* present = nullptr) {
+    DWORD type = 0, bytes = 0;
+    const bool found = RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS;
+    if (present) *present = found;
+    if (!found || (type != REG_SZ && type != REG_MULTI_SZ && type != REG_EXPAND_SZ) || bytes == 0) return {};
+    std::wstring value(bytes / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(key, name, nullptr, nullptr, reinterpret_cast<BYTE*>(value.data()), &bytes) != ERROR_SUCCESS)
+        return {};
+    value.resize(wcslen(value.c_str()));   // first string of a REG_MULTI_SZ
+    return value;
+}
+void addUnregisteredNvidiaVulkanDriver() {
+    for (const char* name : {"VK_ADD_DRIVER_FILES", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"})
+        if (const char* v = std::getenv(name); v && *v) return;
+    HKEY adapters = nullptr;
+    const wchar_t* classKey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classKey, 0, KEY_READ, &adapters) != ERROR_SUCCESS) return;
+    wchar_t sub[256];
+    for (DWORD index = 0;; ++index) {
+        DWORD length = 256;
+        if (RegEnumKeyExW(adapters, index, sub, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY adapter = nullptr;
+        if (RegOpenKeyExW(adapters, sub, 0, KEY_READ, &adapter) != ERROR_SUCCESS) continue;
+        bool registered = false;
+        const std::wstring desc = registryString(adapter, L"DriverDesc");
+        registryString(adapter, L"VulkanDriverName", &registered);
+        const std::wstring gl = registryString(adapter, L"OpenGLDriverName");
+        RegCloseKey(adapter);
+        if (desc.find(L"NVIDIA") == std::wstring::npos || registered || gl.empty()) continue;
+        std::error_code error;
+        const std::filesystem::path driver = std::filesystem::path(gl).parent_path() / L"nv-vk64.json";
+        if (!std::filesystem::exists(driver, error)) continue;
+        if (_wputenv_s(L"VK_ADD_DRIVER_FILES", driver.c_str()) == 0)
+            std::fprintf(stderr, "Vulkan: using the unregistered NVIDIA driver for this run\n");
+        break;
+    }
+    RegCloseKey(adapters);
+}
+}
 #endif
 
 #if defined(AIVERSE_CLIENT_ACTOR)
@@ -61,6 +116,9 @@ std::string projectModule(const std::string& project) {
 
 int aiverseMain(int argc, char** argv) {
     using namespace aiverse::client;
+#if defined(_WIN32)
+    addUnregisteredNvidiaVulkanDriver();   // before any Vulkan instance exists
+#endif
     // One client for every project: the project's data picks the host, not the executable.
     std::string project;
     for (int i = 1; i + 1 < argc; ++i)
