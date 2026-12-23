@@ -33,6 +33,37 @@ void locomotionModes() {
     auto bytes=sim->serialize();auto restored=simulation(modes,open);CHECK(restored->deserialize(bytes)&&restored->checksum()==sim->checksum());
     CHECK(mode(*restored)==LocomotionMode::Dash);
     for(int i=0;i<12;++i){step(*sim,idle);step(*restored,idle);CHECK(restored->checksum()==sim->checksum());}
+    // Hook 23: with motor.roll the Jump button rolls (3.8 m in 24 ticks, on the ground, untouchable for 18), Dash stays the short move.
+    {
+        auto rolls=Json::parse(R"({"actor":{"tickRate":60,"mode":"deathmatch","motor":{"roll":{"distance":3.8,"ticks":24,"cooldownTicks":6,"invulnerableTicks":18}}},
+            "locomotion":{"airDashes":0,"dashSpeedMilli":10000,"dashEndSpeedMilli":0,"dashTicks":12,"dashCooldownTicks":18}})");
+        auto range=open;range.set("spawns",Json::parse("[[0,0.01,0],[0,0.01,-6]]"));
+        auto s=simulation(rolls,range);
+        // One tick; slot 2 stands 6 m behind and may shoot along +z, the way slot 1 rolls.
+        auto both=[&](actor::Input one,bool shoot){
+            actor::Input two;two.sequence=s->tick()+1;two.viewTick=s->tick();if(shoot)two.buttons=actor::Fire;
+            auto c=actor::command(2,two);c.tick=s->tick();s->inject(c);step(*s,one);
+        };
+        auto shotHurts=[&]{const int32_t health=character(*s,1).health;both(idle,true);return character(*s,1).health<health;};
+        for(int i=0;i<10;++i)both(idle,false);
+        CHECK(shotHurts());for(int i=0;i<10;++i)both(idle,false);
+        actor::Input roll;roll.buttons=actor::Jump;
+        const auto from=character(*s,1).pos;both(roll,false);
+        CHECK(mode(*s)==LocomotionMode::Dash&&actor::rolling(*fpsModule(*s).locomotion(*s,1)));
+        const auto saved=s->serialize();auto copy=simulation(rolls,range);CHECK(copy->deserialize(saved)&&actor::rolling(*fpsModule(*copy).locomotion(*copy,1)));
+        CHECK(!shotHurts());
+        for(int i=0;i<18;++i)both(idle,false);
+        CHECK(shotHurts()&&mode(*s)==LocomotionMode::Dash);
+        for(int i=0;i<12;++i)both(idle,false);
+        auto way=character(*s,1).pos-from;
+        CHECK(mode(*s)==LocomotionMode::Ground&&way.z>Real::fromRatio(37,10)&&way.z<Real::fromRatio(41,10)&&fxAbs(way.x)<Real::fromRatio(1,100)&&fxAbs(way.y)<Real::fromRatio(1,10));
+        const auto next=character(*s,1).pos;both(dash,false);
+        CHECK(mode(*s)==LocomotionMode::Dash&&!actor::rolling(*fpsModule(*s).locomotion(*s,1))&&shotHurts());
+        for(int i=0;i<20;++i)both(idle,false);
+        way=character(*s,1).pos-next;CHECK(way.z>Real::fromRatio(19,10)&&way.z<Real::fromRatio(22,10));
+        bool refused=false;try{actor::readConfig(Json::parse(R"({"actor":{"motor":{"roll":{}}}})"));}catch(const JsonError&){refused=true;}
+        CHECK(refused);   // needs the locomotion block
+    }
     auto plainSim=simulation(plain,open);auto plainBytes=plainSim->serialize();CHECK(bytes.size()>plainBytes.size()); // only the block appends bytes
     // Wall run: sprint along the wall (x = 3), jump; the body runs along it and stays up far longer than a jump.
     sim=simulation(modes,wall);for(int i=0;i<10;++i)step(*sim,idle);

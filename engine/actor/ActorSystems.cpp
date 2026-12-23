@@ -79,6 +79,7 @@ void ActorHost::damage(Simulation& sim,uint8_t source,CharacterRef target,int32_
     if(source&&source<=characterCount(sim))attacker.emplace(character(sim,source));
     // Side-effect order: gear / armor -> hits -> knockdown -> kill / loot -> event.
     if(target.health<=0||amount<=0)return;
+    if(attacker&&config_.motor.rollInvulnerableTicks)if(const auto* l=locomotion(sim,target.slot);l&&l->life==target.life&&rollsThroughHits(*l,config_.motor))return;   // hook 23
     if(attacker&&source!=target.slot&&!config_.friendlyFire&&attacker->team==target.team)return;
     if(!config_.gear.empty()){   // gear-tiers: helmets cover zone 1 (head shots), everything else hits zone 2
         if(auto hit=lib::systems::absorbHit(config_.gear,*gear(sim,target.slot),head?1u:2u,amount)){
@@ -136,6 +137,7 @@ bool ActorHost::traceShot(Simulation& sim,uint8_t source,Vec3 eye,Vec3 delta,int
         shotIntent,characterEntity(sim,source),targets,
         [&](const HitPose& target) {
             if(target.slot==source||target.health<=0)return false;
+            if(config_.motor.rollInvulnerableTicks)if(const auto* l=locomotion(sim,target.slot);l&&l->life==target.life&&rollsThroughHits(*l,config_.motor))return false;   // hook 23
             const auto* id=view.tryGetConst<CharacterId>(characterEntity(sim,target.slot));
             return id&&target.life==id->life;
         },

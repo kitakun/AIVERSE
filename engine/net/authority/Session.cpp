@@ -107,7 +107,7 @@ bool recordsSnapshot(const lib::delta::RecordSet& records,Snapshot& out) {
             const auto slot=id&kIdMask;
             if(!slot || slot>=v.traversal.size())return false;
             a(v.traversal[slot]);
-            if(v.traversal[slot]==TraversalPose::None)return false;
+            if(v.traversal[slot]==TraversalPose::None||v.traversal[slot]>TraversalPose::Dash)return false;
         }
         else if(kind==kActor){actor::CharacterSnapshot x;a(x);v.characters.push_back(x);}
         else if(kind==kProjectile){actor::Projectile x;a(x);v.projectiles.push_back(x);}
@@ -353,6 +353,7 @@ void Server::broadcast() {
                     using Mode=lib::mechanics::LocomotionMode;
                     if(body->state.mode==Mode::WallRun)s.traversal[actor.slot]=TraversalPose::WallRun;
                     if(body->state.mode==Mode::Grapple)s.traversal[actor.slot]=TraversalPose::Grapple;
+                    if(module().config().motor.rollTicks&&body->state.mode==Mode::Dash)s.traversal[actor.slot]=actor::rolling(*body)?TraversalPose::Roll:TraversalPose::Dash;   // hook 23
                 }
             }
             s.characters.push_back(actor);

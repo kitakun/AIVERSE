@@ -104,6 +104,15 @@ Config readConfig(const Json& root) {
     c.motor.gravity=number(m,"gravity",20_fx,1_fx,100_fx);
     c.motor.jumpSpeed=number(m,"jumpSpeed",6_fx,Real{},30_fx);
     c.motor.stepHeight=number(m,"stepHeight",c.motor.stepHeight,Real{},1_fx);
+    if(m.has("roll")){   // hook 23
+        const auto& r=m["roll"];
+        if(!r.isObject()||!j.has("locomotion"))throw JsonError("actor.motor.roll: expected object, and rules.locomotion");
+        c.motor.rollTicks=uint32_t(integer(r,"ticks",24,1,600));
+        c.motor.rollCooldownTicks=uint32_t(integer(r,"cooldownTicks",6,0,3600));
+        c.motor.rollInvulnerableTicks=uint32_t(integer(r,"invulnerableTicks",0,0,c.motor.rollTicks));
+        c.motor.rollSpeed=number(r,"distance",4_fx,Real::fromRatio(1,10),50_fx)*Real::fromInt(int32_t(c.tickRate))/Real::fromInt(int32_t(c.motor.rollTicks));
+        if(c.motor.rollSpeed>100_fx)throw JsonError("actor.motor.roll: faster than 100 m/s");
+    }
     auto weapon=[&](const Json& w) {
         if(!w.isNull()&&!w.isObject())throw JsonError("actor.weapon: expected object");
         WeaponConfig v;
@@ -581,7 +590,7 @@ void ActorHost::tick(Simulation& sim) {
         auto a=character(sim,uint8_t(index));
         if(a.input.action==Action::Extension) {   // hook 4: consumed here exactly once; never reaches the actor systems or the motor
             const uint32_t argument=a.input.argument;a.input.action=Action::None;a.input.argument=0;
-            if(!extensions_.empty()&&a.health>0)pendingCommands_.push_back({a.slot,uint16_t(argument>>16),uint16_t(argument&0xFFFF)});
+            if(!extensions_.empty())pendingCommands_.push_back({a.slot,uint16_t(argument>>16),uint16_t(argument&0xFFFF),a.health<=0});
             else ++droppedCommands_;
         }
         if(a.health<=0) {
@@ -596,7 +605,8 @@ void ActorHost::tick(Simulation& sim) {
         }
         if(skydive(sim,a))continue;
         // Race bots drive through the race session (tickRace); they never run the on-foot bot.
-        const bool footBot=bots_[a.slot-1]&&a.lastSequence==0&&!race_;
+        bool footBot=bots_[a.slot-1]&&a.lastSequence==0&&!race_;
+        if(!footBot&&!race_&&botHost_)for(const auto& e:extensions_)if(e.drivesSlot&&e.drivesSlot(sim,a.slot))footBot=true;   // hook 20
         if(footBot&&thinkBot(sim,a)){}
         else if(footBot) {
             std::vector<Vec3> clouds;

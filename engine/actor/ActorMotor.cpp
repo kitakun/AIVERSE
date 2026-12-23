@@ -93,7 +93,7 @@ Vec3 slideReport(Vec3 center,Vec3 delta,Vec3 half,const world::SpatialWorld& wor
 void io(Archive& a,LocomotionBody& l){lib::mechanics::io(a,l.state);a(l.anchor,l.groundNormal,l.buttons,l.life,l.anchored,l.ceiling);}
 bool valid(const LocomotionBody& l){
     auto inside=[](Vec3 v,Real m){return fxAbs(v.x)<=m&&fxAbs(v.y)<=m&&fxAbs(v.z)<=m;};
-    return lib::mechanics::valid(l.state)&&inside(l.anchor,100000_fx)&&inside(l.groundNormal,2_fx)&&(l.buttons&~kButtonBits)==0&&
+    return lib::mechanics::valid(l.state)&&inside(l.anchor,100000_fx)&&inside(l.groundNormal,2_fx)&&(l.buttons&~(kButtonBits|kRollingBit))==0&&
         l.anchored==(l.state.mode==lib::mechanics::LocomotionMode::Grapple);
 }
 void hashLocomotionBody(Hasher& h,const LocomotionBody& l){
@@ -123,8 +123,13 @@ void moveBodyModes(MotorBody& a,LocomotionBody& l,const Input& in,const MotorCon
     // The motor's speed, jump and gravity drive the policy's ground/air core; the rest comes from rules `locomotion`.
     auto config=modes;config.motion.groundSpeed=config.motion.airSpeed=fxMin(speed,100_fx);config.motion.jumpSpeed=c.jumpSpeed;config.motion.gravity=c.gravity;
     LocomotionInput li;li.wish={wish.x,wish.z};li.facing={forward.x,forward.z};
-    li.jumpPressed=(buttons&Jump)&&!crouch&&!a.prone;
+    li.jumpPressed=(buttons&Jump)&&!crouch&&!a.prone&&!c.rollTicks;
     li.dashPressed=(buttons&Dash)&&!(previous&Dash);
+    // Hook 23: a roll is a dash with its own numbers, chosen when it starts and remembered in kRollingBit.
+    const bool rollPressed=c.rollTicks&&(buttons&Jump)&&!(previous&Jump)&&!a.prone;
+    const bool asRoll=l.state.mode==LocomotionMode::Dash?(previous&kRollingBit)!=0:rollPressed;
+    if(rollPressed)li.dashPressed=true;
+    if(asRoll){config.dashEnabled=true;config.dashSpeed=c.rollSpeed;config.dashEndSpeed=fxMin(config.dashEndSpeed,c.rollSpeed);config.dashTicks=c.rollTicks;config.dashCooldownTicks=c.rollCooldownTicks;}
     li.jumpHeld=(buttons&Glide)!=0;
     auto& e=li.env;e.grounded=a.grounded;e.groundNormal=a.grounded?l.groundNormal:Vec3{Real{},1_fx,Real{}};e.ceiling=l.ceiling;
     if(contacts){
@@ -167,6 +172,7 @@ void moveBodyModes(MotorBody& a,LocomotionBody& l,const Input& in,const MotorCon
     const uint32_t tick=l.state.initialized?l.state.lastTick+1:1;
     auto result=stepLocomotion(config,l.state,li,tick,dt);
     if(!result){a.velocity={};return;}   // rejected report (out-of-range geometry): stand still, state untouched
+    if(asRoll&&result->mode==LocomotionMode::Dash)l.buttons|=kRollingBit;
     l.anchored=result->mode==LocomotionMode::Grapple;
     if(!l.anchored)l.anchor={};
     // Sweep: vertical, then horizontal with the motor's step-up (same order as moveBody).

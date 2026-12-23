@@ -129,7 +129,7 @@ int main(int argc,char** argv) {
             }
             auto admit=[&](auto connections) {for(auto& conn:connections) {
                 if(!admissionFile.empty()){gate.enqueue(std::move(conn),now);continue;}
-                uint8_t slot=0;for(size_t i=1;i<=server.simulation().players().size();++i)if(!server.occupied(uint8_t(i))){slot=uint8_t(i);break;}
+                uint8_t slot=0;for(size_t i=1;i<=server.simulation().players().size();++i)if(!map["players"][i-1].getBool("bot",false)&&!server.occupied(uint8_t(i))){slot=uint8_t(i);break;}
                 if(slot)server.attach(slot,std::move(conn));else conn->close();
             }};
             admit(udp.poll(now));admit(ws.poll(now));server.poll(now);

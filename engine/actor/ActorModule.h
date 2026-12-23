@@ -332,7 +332,7 @@ private:
     friend class ActorExtensionContext;
     void setupExtensions(Simulation&,const Json& rules,const Json& map);
     void tickExtensions(Simulation&);
-    struct PendingExtensionCommand{uint8_t slot;uint16_t id,arg;};
+    struct PendingExtensionCommand{uint8_t slot;uint16_t id,arg;bool dead=false;};
     std::vector<PendingExtensionCommand> pendingCommands_;   // consumed from the characters' inputs in tick(), delivered in tickExtensions() of the same tick; empty between ticks
     // Hook 7: project item loot and ledger.
     uint32_t spawnExtensionLoot(Simulation&,Vec3 pos,int32_t item,int32_t count,bool setup);

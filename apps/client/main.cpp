@@ -12,6 +12,7 @@
 #include "ClientMods.h"
 #include "ClientSplash.h"
 #include "HostBoot.h"
+#include "engine/platform/ContentRoot.h"
 #include "engine/platform/EngineDir.h"
 #include "GameClient.h"
 #if !defined(NDEBUG) || defined(AIVERSE_MARKUP_RELEASE)
@@ -114,6 +115,22 @@ std::string projectModule(const std::string& project) {
 }
 }
 
+// A packaged game's own content, known before platform::run() so the module can be read from it.
+void usePackagedContent(const char* argv0) {
+#if defined(__EMSCRIPTEN__)
+    (void)argv0;
+    platform::setContentRoot("/content");
+#elif defined(_WIN32) || defined(__linux__)
+    if (std::getenv("AIVERSE_CONTENT")) return;
+    const std::filesystem::path content = platform::hostExecutablePath(argv0).parent_path() / "content";
+    std::error_code ec;
+    if (std::filesystem::exists(content / "content.rpak", ec) || std::filesystem::exists(content / "game.json", ec))
+        platform::setContentRoot(content.string());
+#else
+    (void)argv0;
+#endif
+}
+
 int aiverseMain(int argc, char** argv) {
     using namespace aiverse::client;
 #if defined(_WIN32)
@@ -123,6 +140,7 @@ int aiverseMain(int argc, char** argv) {
     std::string project;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::string(argv[i]) == "--project") project = argv[++i];
+    if (project.empty()) usePackagedContent(argv[0]);
     const std::string module = projectModule(project);
 #if defined(AIVERSE_CLIENT_ACTOR)
     if (module == "actor") return actorClientMain(argc, argv);

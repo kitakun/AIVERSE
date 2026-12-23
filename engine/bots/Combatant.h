@@ -135,7 +135,7 @@ inline std::optional<Command> combatantCommand(Simulation& sim,const actor::Acto
     }
     if(!drive&&s.target){goal=s.lastKnown;s.decision=ActorDecision::Investigate;}
     if(target){
-        look=center(*target,module.config().motor);s.decision=ActorDecision::Engage;
+        look=drive&&drive->aimAt?*drive->aimAt:center(*target,module.config().motor);s.decision=ActorDecision::Engage;
         if(!drive&&(target->pos-self.pos).xz().length()<=c.preferredRange)goal.reset();
     }
     const bool reload=self.ammo==0&&self.reserve>0;
@@ -163,7 +163,7 @@ inline std::optional<Command> combatantCommand(Simulation& sim,const actor::Acto
         if((self.pos-cfg.zoneCenter).xz().length()>radius*Real::fromRatio(9,10)){goal=cfg.zoneCenter;s.decision=ActorDecision::Zone;}
     }
     if(reload){input.buttons|=actor::Reload;if(s.decision!=ActorDecision::Zone&&s.decision!=ActorDecision::Retreat)s.decision=ActorDecision::Reload;}
-    if(goal){
+    if(goal&&!(drive&&drive->direct)){
         auto next=navigation?navStep(*navigation,module.collision(),self.pos,*goal,c.navigationBudget):waypointStep(module.collision(),nodes,self.pos,*goal,cfg.motor.radius,cfg.motor.height,c.navigationBudget);
         if(!next){s.decision=ActorDecision::Blocked;goal.reset();}
         else goal=next;
@@ -177,7 +177,7 @@ inline std::optional<Command> combatantCommand(Simulation& sim,const actor::Acto
         // Alignment is measured against the engaged target, which a project goal may not be looking at.
         auto aimYaw=desired,aimPitch=pitch;auto aimDistance=delta.length();
         if(drive&&target){
-            auto toTarget=center(*target,cfg.motor)-eye(self,cfg.motor);
+            auto toTarget=(drive->aimAt?*drive->aimAt:center(*target,cfg.motor))-eye(self,cfg.motor);
             aimYaw=wrapTurn(wrapTurn(fxAtan2Turns(toTarget.x,toTarget.z))+error);aimPitch=fxAtan2Turns(toTarget.y,toTarget.xz().length())+error;aimDistance=toTarget.length();
         }
         input.yaw=wrapTurn(self.yaw+fxClamp(turnDelta(desired,self.yaw),-c.turnPerTick,c.turnPerTick));

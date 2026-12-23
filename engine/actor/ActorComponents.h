@@ -62,6 +62,11 @@ void io(Archive&,Input&);
 struct MotorConfig {
     Real radius=Real::fromRatio(3,10),height=Real::fromRatio(18,10),crouchHeight=1_fx;
     Real speed=5_fx,sprintSpeed=8_fx,jumpSpeed=6_fx,gravity=20_fx,stepHeight=Real::fromRatio(3,10);
+    // Hook 23, rules.actor.motor.roll (needs rules `locomotion`): the Jump button starts a roll instead of a jump. The Dash button
+    // keeps its own, usually shorter move (locomotion.dash*). rollTicks 0: off. Shots and blows miss during the first
+    // rollInvulnerableTicks of a roll.
+    Real rollSpeed{};
+    uint32_t rollTicks=0,rollCooldownTicks=0,rollInvulnerableTicks=0;
 };
 
 // ---- character components (defaults = a freshly spawned character)
@@ -242,6 +247,10 @@ struct LocomotionBody {
     Vec3 anchor{},groundNormal{Real{},1_fx,Real{}};
     uint32_t buttons=0,life=0;bool anchored=false,ceiling=false;
 };
+// Hook 23: kept in LocomotionBody::buttons, above the input buttons: the dash under way is a roll.
+constexpr uint32_t kRollingBit=1u<<31;
+inline bool rolling(const LocomotionBody& l){return (l.buttons&kRollingBit)&&l.state.mode==lib::mechanics::LocomotionMode::Dash;}
+inline bool rollsThroughHits(const LocomotionBody& l,const MotorConfig& c){return rolling(l)&&l.state.lastTick-l.state.dashTick<c.rollInvulnerableTicks;}
 void io(Archive&,LocomotionBody&);
 bool valid(const LocomotionBody&);
 void hashLocomotionBody(Hasher&,const LocomotionBody&);

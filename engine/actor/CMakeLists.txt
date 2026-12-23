@@ -37,11 +37,15 @@ if(AIVERSE_BUILD_SERVER AND NOT EMSCRIPTEN)
     target_link_libraries(aiverse_actor_server PRIVATE aiverse_authority)
 endif()
 # Actor projects run in the one game client (apps/client/main.cpp: game.json "module" "actor").
-if(TARGET aiverse_client AND AIVERSE_DESKTOP AND NOT AIVERSE_SCENE_CLIENT AND AIVERSE_GAME_WITH_ACTOR_SYSTEMS)
+# Browser builds too: offline, or joining a host with ?connect=ws://host:port (a page cannot listen or browse the LAN).
+if(TARGET aiverse_client AND (AIVERSE_DESKTOP OR EMSCRIPTEN) AND NOT AIVERSE_SCENE_CLIENT AND AIVERSE_GAME_WITH_ACTOR_SYSTEMS)
     target_sources(aiverse_client PRIVATE ../../apps/actor/client.cpp)
     target_link_libraries(aiverse_client PRIVATE AIVERSE::libraries)   # apps/actor/client.cpp uses library headers
     target_compile_definitions(aiverse_client PRIVATE AIVERSE_CLIENT_ACTOR=1)
     target_link_libraries(aiverse_client PRIVATE aiverse_authority aiverse_render2d aiverse_audio aiverse_fx AIVERSE::MotionWeave AIVERSE::View aiverse_roads_view)
+    if(EMSCRIPTEN)
+        target_link_options(aiverse_client PRIVATE -sSTACK_SIZE=4MB)   # the 64 KB default is too small for the actor host's frames
+    endif()
 endif()
 if(AIVERSE_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_executable(aiverse_actor_transport_tests ../../tests/actor/transport.cpp)

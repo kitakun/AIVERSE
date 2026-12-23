@@ -1,4 +1,5 @@
 #include "PlatformCommon.h"
+#include "ContentRoot.h"
 #include "ContentStream.h"
 #include "PluginJson.h"
 #include "Plugins.h"
@@ -99,6 +100,7 @@ float dpiScale() { return g_hosted ? g_hosted->scale : state().scale; }
 bool isTouchDevice() { return g_hosted ? g_hosted->touch : state().touch; }
 void requestQuit() { if (g_hosted) g_hosted->quitRequested = true; else state().quit = true; }
 std::string contentRoot() { return contentRootFor(); }
+void setContentRoot(const std::string& dir) { state().contentRoot = dir; }
 std::string userDataDir() { return state().userDir; }
 
 // ------------------------------------------------------------------ text input
@@ -474,7 +476,11 @@ std::unique_ptr<pack::Source> openLooseContent(const std::string& rel) {
     return pack::openFileSource(contentRootFor() + "/" + rel);
 }
 
-static bool readOwnContentFile(const std::string& rel, std::string& out) {
+static bool readOwnContentFile(const std::string& name, std::string& out) {
+    // Hosts that address a project by folder ask for "<content root>/file": the same file the pack knows as "file".
+    const std::string& root = contentRootFor();
+    const bool underRoot = !root.empty() && name.size() > root.size() + 1 && name[root.size()] == '/' && name.compare(0, root.size(), root) == 0;
+    const std::string rel = underRoot ? name.substr(root.size() + 1) : name;
     if (!state().packs.empty()) {
         if (state().packs.read(rel, out)) return true;
         detail::requestChunkFor(rel);

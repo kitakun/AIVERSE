@@ -120,6 +120,11 @@ struct BotGoal {
     std::optional<uint16_t> command;   // hook 4 command delivered this tick (before extension ticks), as if the bot had sent Action::Extension
     std::optional<uint16_t> commandArg;
     bool interact=false;               // press Interact (pick up loot, use)
+    enum class Evade:uint8_t { None,Roll,Dash };
+    Evade evade=Evade::None;           // hook 23: start a roll (rules.actor.motor.roll) or a quick dash this tick, toward evadeDirection
+    Vec3 evadeDirection{};             // horizontal, world space; replaces the walking direction of this tick
+    std::optional<Vec3> aimAt;         // hook 23: with targetSlot: aim here instead of at its centre (to lead a target with slow shots)
+    bool direct=false;                 // hook 20: moveTo is a waypoint the project already planned: walk straight at it, no engine path check
 };
 // One project feature, as a registration record (like game::HostSystemsKind): plain data and callbacks over the World, no class
 // hierarchy (tools/ecs/check_ecs.py forbids `virtual` in simulation code). The record is stateless; extension state is World data.
@@ -143,6 +148,8 @@ struct ActorExtension {
     // onCommand runs in the tick context (addBox / removeBox / rng / sim); declare World writes in `access`.
     std::vector<uint16_t> commands;
     std::function<void(ActorExtensionContext&,uint8_t slot,uint16_t commandId,uint16_t arg)> onCommand;
+    // Hook 22: also deliver onCommand for characters that are dead (e.g. a vote to start over). Default: dropped.
+    bool deadCommands=false;
     // Hook 7: project item ledger. Called for items 300..399 only, at the tick boundary of the tick that changed the inventory
     // (after the `actor` system, before onCommand and every extension `tick`), in the order the changes happened. delta > 0: the
     // slot gained that many (Pickup); delta < 0: lost them (Drop onto the ground, or Death: the bag is replaced when the character
@@ -160,6 +167,9 @@ struct ActorExtension {
     // freeze: no movement, no stance change, no firing, only Prone survives. Read-only: decide from the extension's World state.
     // Empty or false everywhere: bytes and behaviour are those of the unextended host.
     std::function<bool(const Simulation&,uint8_t slot)> holdsCharacter;
+    // Hook 20: true = `botGoal` drives this slot this tick even when a player is connected to it (an autopilot); the player's own
+    // input is replaced. Needs `rules.actor.bots` (Config::bots). Asked per character every tick; read-only like holdsCharacter.
+    std::function<bool(const Simulation&,uint8_t slot)> drivesSlot;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.

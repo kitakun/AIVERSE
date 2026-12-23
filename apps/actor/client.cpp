@@ -5,6 +5,7 @@
 #include "engine/net/authority/Session.h"
 #include "engine/actor/Project.h"
 #include "engine/actor/ActorClientExtension.h"
+#include "engine/render/AsyncModelCpuQueue.h"
 #include "engine/render/CameraBehavior.h"
 #include "engine/render/CameraShoulder.h"
 #include "LastStandingHud.h"
@@ -66,8 +67,12 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <random>
 #include <iterator>
 #include <chrono>
+#include <set>
+#include <deque>
+#include <thread>
 #include <optional>
 #include <map>
 #include <memory>
@@ -283,7 +288,7 @@ struct App {
         std::string probe;
         if(!platform::readContentFile(projectRoot+"/ui/hud.rml",probe))return;
         ui::UiLayer::FileReader reader=[root=projectRoot](const std::string& path,std::string& out){
-            if(path.rfind("engine/",0)==0)return platform::readContentFile("engine/assets/"+path.substr(7),out)||platform::readContentFile(path,out);
+            if(path.rfind("engine/",0)==0)return platform::readContentFile(path,out);
             return platform::readContentFile(root+"/"+path,out);
         };
         if(!gameUi.init(device,"fonts/ui.ttf",reader)){std::fprintf(stderr,"actor client: ui/hud.rml: UI layer init failed\n");return;}
@@ -304,6 +309,13 @@ struct App {
         c.Bind("dead",&hud.dead);c.Bind("weapon",&hud.weapon);c.Bind("status",&hud.status);
         c.Bind("slots",&hud.slots);c.Bind("lines",&hud.lines);
         hudHandle=c.GetModelHandle();
+        lua_pushlightuserdata(gameUiLua,this);   // hook 22: actor_command(id[,arg])
+        lua_pushcclosure(gameUiLua,[](lua_State* L)->int{
+            auto* self=static_cast<App*>(lua_touserdata(L,lua_upvalueindex(1)));
+            self->uiCommand=uint32_t(uint16_t(luaL_checkinteger(L,1)))<<16|uint16_t(luaL_optinteger(L,2,0));
+            return 0;
+        },1);
+        lua_setglobal(gameUiLua,"actor_command");
         Rml::ElementDocument* document=gameUi.loadDocument("hud.rml");   // the project's ui/hud.rml (engine/ui/ has none)
         if(!document){std::fprintf(stderr,"actor client: ui/hud.rml did not load\n");return;}
         document->Show();
@@ -378,8 +390,7 @@ struct App {
         return !quitting;
     }
     bool quitting=false;   // hook 19: Exit / Restart asked the platform to quit; frames draw nothing more
-    void loadWeaponSocket() {
-        const auto read=[](const Json& j,WeaponSocket& out) {
+    static void readWeaponSocket(const Json& j,WeaponSocket& out) {
             if(!j.isObject())return;
             for(const char* key:{"offset","rotation"}) {
                 if(!j[key].isArray())continue;
@@ -387,7 +398,9 @@ struct App {
                 size_t i=0;
                 for(const auto& v:j[key].items())if(i<3)dst[i++]=float(v.toDouble(0.0));
             }
-        };
+    }
+    void loadWeaponSocket() {
+        const auto read=readWeaponSocket;
         const auto& socket=rules["actor"]["visual"]["weaponSocket"];
         weaponSocket={};weaponSocketWeapons.clear();weaponBone=-1;
         if(socket.isObject()) {
@@ -415,7 +428,8 @@ struct App {
     // `hand` is the character world matrix times the hand bone (nullptr: no bone, the weapon is
     // anchored on the body and follows the aim). Weapon space: +Z forward, origin at the grip.
     WeaponPose weaponPose(const actor::CharacterSnapshot& c,render::float3 position,float yaw,float pitch,
-                          const render::mat4* hand) const {
+                          const render::mat4* hand,const WeaponSocket* own=nullptr) const {
+        const WeaponSocket& weaponSocket=own?*own:this->weaponSocket;
         const auto& weapon=config.weapons[std::min(size_t(c.weaponIndex),config.weapons.size()-1)];
         const auto aim=render::mat4::rotateY(yaw)*render::mat4::rotateX(-pitch);
         WeaponPose out;
@@ -438,6 +452,21 @@ struct App {
     // Same body transform as the character draw, for effects that run before it.
     WeaponPose weaponPoseFor(const actor::CharacterSnapshot& c,render::float3 position,float yaw,float pitch) {
         const auto found=characterEntities.find(c.slot);
+        if(const auto* body=characterLook(c.slot);body&&body->weaponBone>=0&&found!=characterEntities.end()) {
+            const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
+            if(posed&&posed->valid&&size_t(body->weaponBone)<posed->matrices.size()) {
+                // Rigs carry unit scales on their bones: keep the hand's place and direction only.
+                const auto hand=render::mat4::translate(position+render::float3{0,body->heightOffset,0})*render::mat4::rotateY(yaw)
+                    *render::mat4::scale({body->scale,body->scale,body->scale})*posed->matrices[size_t(body->weaponBone)];
+                const auto at=hand.transformPoint({0,0,0});
+                const auto x=render::normalize(hand.transformDir({1,0,0})),y=render::normalize(hand.transformDir({0,1,0})),z=render::normalize(hand.transformDir({0,0,1}));
+                render::mat4 frame;
+                const render::float3 axes[3]={x,y,z};
+                for(int col=0;col<3;++col){frame.at(0,col)=axes[col].x;frame.at(1,col)=axes[col].y;frame.at(2,col)=axes[col].z;}
+                frame.at(0,3)=at.x;frame.at(1,3)=at.y;frame.at(2,3)=at.z;
+                return weaponPose(c,position,yaw,pitch,&frame,&body->socket);
+            }
+        }
         if(weaponBone>=0 && !characterBakedCrowd && found!=characterEntities.end()) {
             const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
             if(posed && posed->valid && size_t(weaponBone)<posed->matrices.size()) {
@@ -490,19 +519,130 @@ struct App {
     World characterPresentation;
     std::unique_ptr<render::Model> characterModel;
     // Static models placed by client extensions (hook 11), keyed by project-relative path; a failed load stays null (warned once).
+    // Hook 21: imported on worker threads and uploaded here, a few milliseconds per frame. A model drawn before it is ready is
+    // skipped and moves to the front of the queue; rules.actor.visual.preload lists files ("a.glb") and folders ("dir/") to
+    // load in the background from the start.
     std::map<std::string,std::unique_ptr<render::Model>> extensionModels;
-    const render::Model* extensionModel(gfx::Device& device,const std::string& path) {
-        auto found=extensionModels.find(path);
-        if(found!=extensionModels.end())return found->second.get();
-        std::unique_ptr<render::Model> model;
-        try {
-            std::vector<std::string> warnings;
-            auto reader=[](const std::string& file,std::string& text){return platform::readContentFile(file,text);};
-            model=render::loadModel(projectRoot+"/"+path,reader,&warnings);
-            if(model&&!render::uploadModel(device,*model)){render::releaseModel(device,*model);model.reset();}
-        } catch(const std::exception& error){std::fprintf(stderr,"actor client: model %s: %s\n",path.c_str(),error.what());model.reset();}
-        if(!model)std::fprintf(stderr,"actor client: model %s did not load\n",path.c_str());
-        return extensionModels.emplace(path,std::move(model)).first->second.get();
+    std::set<std::string> requestedModels;
+    std::shared_ptr<render::ModelTextureCache> modelTextures=std::make_shared<render::ModelTextureCache>();
+    static bool readModelFile(const std::string& file,std::string& text){return platform::readContentFile(file,text);}
+#ifndef __EMSCRIPTEN__
+    render::AsyncModelCpuQueue modelQueue;
+#else
+    std::deque<std::string> modelQueue;   // the browser build has no threads: one import per frame, urgent ones first
+#endif
+    void requestModel(const std::string& path,render::ModelLoadPriority priority) {
+        if(extensionModels.count(path))return;
+#ifndef __EMSCRIPTEN__
+        requestedModels.insert(path);
+        modelQueue.request(projectRoot+"/"+path,readModelFile,modelTextures,priority);
+#else
+        const bool urgent=priority!=render::ModelLoadPriority::Background;
+        const auto queued=std::find(modelQueue.begin(),modelQueue.end(),path);
+        if(queued!=modelQueue.end()) {
+            if(!urgent||requestedModels.count(path))return;   // already waiting, already urgent
+            modelQueue.erase(queued);
+        }
+        if(urgent){requestedModels.insert(path);modelQueue.push_front(path);}else modelQueue.push_back(path);
+#endif
+    }
+    const render::Model* extensionModel(gfx::Device&,const std::string& path) {
+        if(const auto found=extensionModels.find(path);found!=extensionModels.end())return found->second.get();
+        requestModel(path,render::ModelLoadPriority::Visible);
+        return nullptr;
+    }
+    void preloadModels() {
+#ifndef __EMSCRIPTEN__
+        modelQueue.setWorkerCount(std::clamp<size_t>(std::thread::hardware_concurrency()/2,1,4));
+        modelQueue.setMaxQueued(4096);
+#endif
+        for(const auto& entry:rules["actor"]["visual"]["preload"].items()) {
+            const std::string path=entry.str();
+            if(path.empty()||path.back()!='/'){requestModel(path,render::ModelLoadPriority::Background);continue;}
+            std::error_code ec;   // a folder needs a real file system; elsewhere its models load on first use
+            for(const auto& file:std::filesystem::directory_iterator(projectRoot+"/"+path,ec))
+                if(file.path().extension()==".glb")requestModel(path+file.path().filename().string(),render::ModelLoadPriority::Background);
+        }
+    }
+    void uploadReadyModels(gfx::Device& device) {
+#ifdef __EMSCRIPTEN__
+        if(modelQueue.empty())return;
+        const std::string path=modelQueue.front();modelQueue.pop_front();requestedModels.erase(path);
+        std::vector<std::string> warnings;
+        auto model=render::loadModel(projectRoot+"/"+path,readModelFile,&warnings,modelTextures);
+        if(model&&!render::uploadModel(device,*model)){render::releaseModel(device,*model);model.reset();}
+        if(!model)std::fprintf(stderr,"actor client: model %s did not load%s%s\n",path.c_str(),warnings.empty()?"":": ",warnings.empty()?"":warnings.back().c_str());
+        extensionModels[path]=std::move(model);
+#else
+        const auto start=std::chrono::steady_clock::now();
+        render::AsyncModelCpuQueue::Prepared ready;
+        while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(4)&&modelQueue.pollReady(ready)) {
+            const std::string path=ready.source.substr(projectRoot.size()+1);
+            if(ready.model&&!render::uploadModel(device,*ready.model)){render::releaseModel(device,*ready.model);ready.model.reset();}
+            if(!ready.model)std::fprintf(stderr,"actor client: model %s did not load%s%s\n",path.c_str(),ready.warnings.empty()?"":": ",ready.warnings.empty()?"":ready.warnings.back().c_str());
+            requestedModels.erase(path);
+            extensionModels[path]=std::move(ready.model);
+        }
+#endif
+    }
+    // Hook 21: character looks (rules.actor.visual.looks: name -> {model, scale, heightOffset, animationGraph, montages,
+    // weaponSocket}), one per character kind. Loaded on first use, or ahead of time through rules.actor.visual.preload; a
+    // character keeps the box fallback until its look is ready. rules.actor.visual.look names the default look.
+    struct CharacterLook {
+        const render::Model* model=nullptr;
+        bool failed=false;
+        std::shared_ptr<const render::AnimationGraph> graph;
+        std::map<std::string,std::shared_ptr<const motionweave::MontageDefinition>> montages;
+        float scale=1,heightOffset=0;
+        int weaponBone=-1;
+        WeaponSocket socket;
+    };
+    std::map<std::string,CharacterLook> characterLooks;
+    std::map<uint8_t,std::map<std::string,float>> characterSmoothed;   // eased graph parameters per slot
+    std::map<uint8_t,std::string> characterLookOf;                     // look each presentation entity was built with
+    std::string characterLookName(uint8_t slot) const {
+        for(const auto& e:actor::actorClientExtensions())if(e.characterLook&&extensionActive(e.name))
+            if(auto name=e.characterLook(slot);!name.empty())return name;
+        return rules["actor"]["visual"].getStr("look");
+    }
+    bool extensionHidesCharacter(uint8_t slot,const Vec3& feet) const {
+        for(const auto& e:actor::actorClientExtensions())if(e.hidesCharacter&&extensionActive(e.name)&&e.hidesCharacter(slot,feet))return true;
+        return false;
+    }
+    // The slot's look when it is loaded; null: none configured, still loading, or broken.
+    const CharacterLook* characterLook(uint8_t slot) const {
+        const auto found=characterLooks.find(characterLookName(slot));
+        return found!=characterLooks.end()&&found->second.graph?&found->second:nullptr;
+    }
+    void updateCharacterLooks(gfx::Device& device) {
+        const auto& defs=rules["actor"]["visual"]["looks"];
+        if(!defs.isObject())return;
+        std::set<std::string> wanted;
+        for(const auto& c:client->snapshot().characters)wanted.insert(characterLookName(c.slot));
+        for(const auto& [name,def]:defs.members()) {
+            auto& look=characterLooks[name];
+            if(look.graph||look.failed)continue;
+            const std::string file=def.getStr("model");
+            const auto known=extensionModels.find(file);
+            if(!wanted.count(name)&&(known==extensionModels.end()||!known->second))continue;   // neither in use nor preloaded
+            const render::Model* model=extensionModel(device,file);
+            if(!model){look.failed=known!=extensionModels.end();continue;}
+            try {
+                look.model=model;
+                look.scale=float(def["scale"].toDouble(1.0));look.heightOffset=float(def["heightOffset"].toDouble(0.0));
+                for(const auto& [action,montage]:def["montages"].members())
+                    look.montages[action]=motionweave::compileMontageAsset(*model,montage);
+                const auto& socket=def["weaponSocket"];
+                look.socket=weaponSocket;
+                readWeaponSocket(socket,look.socket);
+                look.socket.scale=float(socket["scale"].toDouble(look.socket.scale));
+                look.weaponBone=model->findNode(socket.getStr("bone","hand.R"));
+                look.graph=render::AnimationGraph::compile(*model,def["animationGraph"]);
+            } catch(const std::exception& error) {
+                std::fprintf(stderr,"actor client: look %s: %s (box fallback)\n",name.c_str(),error.what());
+                look.failed=true;look.graph.reset();
+            }
+        }
     }
     std::shared_ptr<const render::AnimationGraph> characterGraph;
     ::aiverse::view::AppearanceAssetRegistry characterAppearanceRegistry;
@@ -513,6 +653,7 @@ struct App {
     uint32_t traversalLife=0;
     std::map<uint8_t,uint32_t> characterLives;
     std::map<uint8_t,actor::view::ReplicatedAnimationActions> characterActions;
+    std::map<uint8_t,net::authority::TraversalPose> characterPose;   // hook 23: last frame's, to start a roll / dash montage once
     std::map<std::string,std::shared_ptr<const motionweave::MontageDefinition>> characterMontages;
     float characterScale=1.f,characterHeightOffset=0.f;
     bool characterBakedCrowd=false,characterBakeAvailable=false;
@@ -536,6 +677,8 @@ struct App {
     // actor_menu("resume" | "restart" | "exit"), handled at the start of the next frame. Restart: a host shuts its server
     // down and starts the game again with the arguments it was launched with; a joined player leaves the session.
     Rml::ElementDocument* menuDocument=nullptr;bool menuOpen=false;std::string menuAction;
+    bool hudCursor=false;std::optional<uint32_t> uiCommand;   // hook 22: an extension asked for the mouse; actor_command from the HUD's Lua
+    uint64_t seed=1;   // of a session this client hosts (offline or listen); actorClientMain: --seed N, else random
     std::vector<std::string> launchArgs;std::filesystem::path launchDir;   // argv and the working folder at launch
     std::string rebindContext, settingsError;
     std::uint64_t rebindMapping=0;
@@ -737,6 +880,14 @@ struct App {
         look.settings=render::cameraLookFrom(cameraBlock("firstPerson"));
         chase=render::cameraChaseFrom(cameraBlock("chase"));
         shoulder=render::CameraShoulder::from(cameraBlock("shoulder"));
+        if(render::Renderer3D::mobileGlslBackend(device)) {
+            // GLES / WebGL, as apps/client/GameClient.cpp: this host never sets a static light grid, and Edge on D3D11 needed
+            // 60 s for each lit program with its code inside, 10 s without, 1.3 s with the one-tap sun shadow as well.
+            device.setGlslPrelude("#define AIVERSE_NO_LIGHT_GRID 1\n");
+            renderer.lights.setStaticLightGridShaders(false);
+            renderer.setMobileShadowFilter(true);
+            if(device.info().backend==gfx::Backend::GLES3)device.setDeferredShaderBuild(true);   // built when first drawn
+        }
         renderer.init(device);renderer.setShadowQuality(render::ShadowQuality::Low);
         renderer.lights.setQuality(render::LightSystem::defaultQualityFor(device,platform::isTouchDevice()));
         renderer.lights.setMapMinExtent(128.0f);   // lamps down a corridor stay lit, not only those near the close shoulder camera   // per-pixel lamps on desktop GPUs (AIVERSE_LIGHTS overrides)
@@ -762,11 +913,12 @@ struct App {
             roads.init(device,rules["roadTypes"],[this](const std::string& path,std::string& text){return platform::readContentFile(projectRoot+"/"+path,text);});
             roads.setMap(map);hasRoads=true;
         }
-        gui.init(device,"engine/assets/fonts/ui.ttf",17);
+        gui.init(device,"engine/fonts/ui.ttf",17);
         render::MeshBuilder builder;builder.color(render::rgba(255,255,255)).box({0,0.5f,0},{1,1,1});cube=builder.upload(device);
         loadAnimatedCharacter(device);
         loadWeaponSocket();
-        lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/assets/lang"});
+        preloadModels();
+        lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/lang"});
         initProjectHud(device);   // after the language table: "@key" texts are translated while the document loads
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
@@ -790,7 +942,7 @@ struct App {
         if(const char* mode=std::getenv("AIVERSE_AUDIO")){ac.openDevice=std::string(mode)!="off";ac.nullBackend=std::string(mode)=="null";}
         if(const char* wav=std::getenv("AIVERSE_AUDIO_CAPTURE"))ac.capturePath=wav;
         audio.init(ac);std::string bank,error;
-        if(platform::readContentFile(projectRoot+"/audio.json",bank)||platform::readContentFile("engine/assets/actor_audio.json",bank))if(!audio.loadBank(Json::parse(bank),[](const auto& file,auto& out){return platform::readContentFile(file,out);},&error))std::fprintf(stderr,"FPS audio: %s\n",error.c_str());
+        if(platform::readContentFile(projectRoot+"/audio.json",bank)||platform::readContentFile("engine/actor_audio.json",bank))if(!audio.loadBank(Json::parse(bank),[](const auto& file,auto& out){return platform::readContentFile(file,out);},&error))std::fprintf(stderr,"FPS audio: %s\n",error.c_str());
     }
 
     // Source-owned resource publication; MotionWeave and the presentation
@@ -986,10 +1138,12 @@ struct App {
         }
     }
     bool showRemoteDeathMontage(const actor::CharacterSnapshot& remote) const {
-        if(characterBakedCrowd || remote.health>0 || !characterModel)return false;
-        const auto death=characterMontages.find("death");
+        const auto* body=characterLook(remote.slot);
+        if(characterBakedCrowd || remote.health>0 || (!characterModel&&!body))return false;
+        const auto& montages=body?body->montages:characterMontages;
+        const auto death=montages.find("death");
         const auto actor=characterEntities.find(remote.slot);
-        if(death==characterMontages.end() || actor==characterEntities.end())return false;
+        if(death==montages.end() || actor==characterEntities.end())return false;
         const auto* slots=characterPresentation.tryGetConst<
             motionweave::AnimationMontageSlotsComponent>(actor->second);
         if(!slots)return false;
@@ -998,7 +1152,7 @@ struct App {
         return false;
     }
     void updateCharacterAnimations(double dt,const actor::CharacterSnapshot& local) {
-        if (!characterModel || !characterGraph) return;
+        if ((!characterModel || !characterGraph) && characterLooks.empty()) return;
         const auto& actors=client->snapshot().characters;
         size_t remoteCount=0;
         for(const auto& remote:actors)
@@ -1076,6 +1230,15 @@ struct App {
         for (const auto& remote:actors) {
             if (remote.slot==local.slot && !shoulder.enabled) continue;
             presentSlots.insert(remote.slot);
+            const CharacterLook* body=characterLook(remote.slot);
+            const std::string lookName=body?characterLookName(remote.slot):std::string();
+            if(!body && !characterModel)continue;
+            if(auto built=characterEntities.find(remote.slot);built!=characterEntities.end()&&characterLookOf[remote.slot]!=lookName) {
+                characterPresentation.destroy(built->second);   // the look finished loading or changed
+                characterEntities.erase(built);
+            }
+            characterLookOf[remote.slot]=lookName;
+            const auto& montages=body?body->montages:characterMontages;
             Entity e;
             const auto found=characterEntities.find(remote.slot);
             if (found==characterEntities.end()) {
@@ -1097,8 +1260,8 @@ struct App {
                     characterPresentation.add<motionweave::AnimationCrowdSampleComponent>(e);
                 } else {
                     auto& asset=characterPresentation.add<motionweave::AnimationAssetComponent>(e);
-                    asset.model=characterModel.get();
-                    asset.graph=characterGraph;
+                    asset.model=body?body->model:characterModel.get();
+                    asset.graph=body?body->graph:characterGraph;
                     characterPresentation.add<motionweave::AnimationPlayerComponent>(e);
                     characterPresentation.add<motionweave::AnimationPoseComponent>(e);
                     if(const auto phase=phaseHandoff.find(remote.slot);
@@ -1107,7 +1270,7 @@ struct App {
                             e,motionweave::AnimationPhaseSeedComponent{phase->second});
                     characterPresentation.add<motionweave::AnimationInputsComponent>(e);
                     characterPresentation.add<motionweave::AnimationGraphNotifiesComponent>(e);
-                    if(!characterMontages.empty())
+                    if(!montages.empty())
                         characterPresentation.add<motionweave::AnimationMontageSlotsComponent>(e);
                     characterPresentation.add<motionweave::AnimationBudgetComponent>(e);
                     characterPresentation.add<motionweave::AnimationSignificanceComponent>(e);
@@ -1118,15 +1281,25 @@ struct App {
                 knownLife->second!=remote.life;
             characterLives[remote.slot]=remote.life;
             auto& traversal=characterPresentation.get<Traversal>(e);
-            if(respawn || remote.health<=0 || remote.vehicle)traversal={};
+            if(respawn || remote.health<=0 || remote.vehicle){traversal={};characterPose.erase(remote.slot);}
+            std::string evadeMontage;
             if(config.locomotion && remote.health>0 && !remote.vehicle) {
                 using Pose=net::authority::TraversalPose;
                 auto pose=client->snapshot().traversal[remote.slot];
                 if(remote.slot==local.slot) {
                     using Mode=lib::mechanics::LocomotionMode;
                     const auto mode=client->predictedLocomotion().state.mode;
-                    pose=mode==Mode::WallRun?Pose::WallRun:mode==Mode::Grapple?Pose::Grapple:Pose::None;
+                    pose=mode==Mode::WallRun?Pose::WallRun:mode==Mode::Grapple?Pose::Grapple:
+                        mode==Mode::Dash&&config.motor.rollTicks?(actor::rolling(client->predictedLocomotion())?Pose::Roll:Pose::Dash):Pose::None;
                 }
+                if((pose==Pose::Roll||pose==Pose::Dash)&&pose!=characterPose[remote.slot]) {   // hook 23: montages rollForward .. dashRight
+                    const auto velocity=visual(remote.velocity);
+                    const float turn=remote.slot==local.slot?sentYaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
+                    const float ahead=velocity.x*std::sin(turn)+velocity.z*std::cos(turn),left=velocity.x*std::cos(turn)-velocity.z*std::sin(turn);
+                    evadeMontage=std::string(pose==Pose::Roll?"roll":"dash")+
+                        (std::abs(ahead)>=std::abs(left)?(ahead>=0?"Forward":"Back"):(left>0?"Left":"Right"));
+                }
+                characterPose[remote.slot]=pose;
                 traversal.update(pose==Pose::WallRun?Traversal::Move::WallRun:
                                  pose==Pose::Grapple?Traversal::Move::Grapple:Traversal::Move::Normal,
                                  visual(remote.velocity),float(dt));
@@ -1148,10 +1321,10 @@ struct App {
                 if(auto* slots=characterPresentation.tryGet<motionweave::AnimationMontageSlotsComponent>(e)) {
                     if(respawn)slots->players.clear();
                     for(const auto& [enabled,action] : std::initializer_list<std::pair<bool,const char*>>{
-                        {triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
+                        {!evadeMontage.empty(),evadeMontage.c_str()},{triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
                         if(!enabled)continue;
-                        const auto asset=characterMontages.find(action);
-                        if(asset!=characterMontages.end())
+                        const auto asset=montages.find(action);
+                        if(asset!=montages.end())
                             motionweave::playAnimationSlot(*slots,asset->second);
                     }
                 }
@@ -1163,6 +1336,31 @@ struct App {
                 inputs.set("dead",remote.health<=0?1.f:0.f);
                 inputs.set("grounded",remote.grounded?1.f:0.f);
                 inputs.set("reloading",remote.reloadUntil?1.f:0.f);
+                if(body) {
+                    // Hook 21: eased 0..1 parameters: moving, ahead (1 forward, 0 back), rightward, sideways (share of strafing),
+                    // running, crouching, armed, plus the extensions' own (characterInputs).
+                    auto& eased=characterSmoothed[remote.slot];
+                    if(respawn)eased.clear();
+                    const float blend=1.f-std::exp(-float(std::clamp(dt,0.,.25))*12.f);
+                    const auto ease=[&](const char* name,float target) {
+                        const auto [entry,fresh]=eased.try_emplace(name,target);
+                        if(!fresh)entry->second+=(target-entry->second)*blend;
+                        inputs.set(name,entry->second);
+                    };
+                    const auto velocity=visual(remote.velocity);
+                    const float turn=remote.slot==local.slot?sentYaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
+                    const float ahead=velocity.x*std::sin(turn)+velocity.z*std::cos(turn),left=velocity.x*std::cos(turn)-velocity.z*std::sin(turn);
+                    const float flat=std::hypot(ahead,left);
+                    ease("moving",flat>.3f?1.f:0.f);
+                    if(flat>.3f) {
+                        ease("ahead",ahead>=-.1f*flat?1.f:0.f);ease("rightward",left<0?1.f:0.f);
+                        ease("sideways",std::abs(left)/(std::abs(left)+std::abs(ahead)));
+                    } else for(const char* name:{"ahead","rightward","sideways"})ease(name,eased.count(name)?eased[name]:(name[0]=='a'?1.f:0.f));
+                    ease("crouching",remote.crouched?1.f:0.f);
+                    ease("armed",remote.owned&(1u<<remote.weaponIndex)?1.f:0.f);
+                    for(const auto& ext:actor::actorClientExtensions())if(ext.characterInputs&&extensionActive(ext.name))
+                        ext.characterInputs(remote.slot,[&](const char* name,float value){ease(name,value);});
+                }
                 auto& significance=characterPresentation.get<motionweave::AnimationSignificanceComponent>(e);
                 const float distance=render::length(visual(remote.pos-local.pos));
                 significance.pixels=720.f*1.8f/std::max(1.f,distance);
@@ -1176,7 +1374,7 @@ struct App {
             if(!presentSlots.contains(it->first)) {
                 characterPresentation.destroy(it->second);
                 characterLives.erase(it->first);
-                characterActions.erase(it->first);
+                characterActions.erase(it->first);characterSmoothed.erase(it->first);characterPose.erase(it->first);characterLookOf.erase(it->first);
                 it=characterEntities.erase(it);
             } else ++it;
         }
@@ -1253,6 +1451,7 @@ struct App {
             if(e.type==E::KeyDown&&e.key==K::Escape&&!e.repeat){setMenuOpen(!menuOpen);return;}
             if(menuOpen){gameUi.handleEvent(e);return;}
         }
+        if(hudCursor&&e.type!=E::KeyDown&&e.type!=E::KeyUp){gameUi.handleEvent(e);return;}   // hook 22
         if(e.type==E::KeyDown&&e.key==K::Escape){
             platform::setPointerLock(false);inputAdapter.focusLost();
             input.buttons=0;input.action=actor::Action::None;
@@ -1341,11 +1540,15 @@ struct App {
         if(lan.searching){lanSearchFrame(device,dt,now);return;}
         if(listen&&!lan.game.empty())lanHostUpdate(now);
         if(listen) {
-            auto admit=[&](auto connections){for(auto& conn:connections){uint8_t slot=0;for(size_t i=2;i<=map["players"].size();++i)if(!server->occupied(uint8_t(i))){slot=uint8_t(i);break;}if(slot)server->attach(slot,std::move(conn));else conn->close();}};
+            auto admit=[&](auto connections){for(auto& conn:connections){uint8_t slot=0;for(size_t i=2;i<=map["players"].size();++i)if(!map["players"][i-1].getBool("bot",false)&&!server->occupied(uint8_t(i))){slot=uint8_t(i);break;}if(slot)server->attach(slot,std::move(conn));else conn->close();}};
             admit(udp.poll(now));admit(ws.poll(now));
         }
 #endif
         client->updateStreaming();client->poll(now);if(server)server->poll(now);
+        uploadReadyModels(device);updateCharacterLooks(device);
+        bool cursor=false;   // hook 22
+        for(const auto& e:actor::actorClientExtensions())if(e.wantsCursor&&extensionActive(e.name)&&e.wantsCursor())cursor=true;
+        if(cursor!=hudCursor){hudCursor=cursor;if(!menuOpen&&!settingsOpen)platform::setPointerLock(!cursor);}
         const bool playing=platform::pointerLocked() && !settingsOpen && !menuOpen;
         if(settingsOpen) {
             platform::pollGamepads();
@@ -1400,6 +1603,12 @@ struct App {
                 const float scaled=float(std::min(dt,0.25))*pxPerSecond;
                 look.motion(stick->value.x*scaled,stick->value.y*scaled,aimHeld);
             }
+        }else{
+            inputAdapter.focusLost();
+            input.buttons=0;input.action=actor::Action::None;
+            fireHeld=fireQueued=jumpQueued=aimHeld=false;
+        }
+        if(playing||(hudCursor&&!settingsOpen&&!menuOpen)){
             // Hook 4: extension commands for this frame's input (ActorClientExtension::input).
             for(const auto& e:actor::actorClientExtensions())if(e.input&&extensionActive(e.name)) {
                 actor::ClientInputContext ic;ic.dt=float(std::min(dt,0.25));ic.tick=client->snapshot().tick;ic.slot=client->predicted().slot;
@@ -1407,11 +1616,16 @@ struct App {
                 e.input(ic);
                 if(ic.sent){input.action=actor::Action::Extension;input.argument=ic.packed;}
             }
-        }else{
-            inputAdapter.focusLost();
-            input.buttons=0;input.action=actor::Action::None;
-            fireHeld=fireQueued=jumpQueued=aimHeld=false;
         }
+        if(uiCommand){input.action=actor::Action::Extension;input.argument=*uiCommand;uiCommand.reset();}   // hook 22
+        // Hook 21: the server drives this character: look where it looks.
+        for(const auto& e:actor::actorClientExtensions())if(e.followsBody&&extensionActive(e.name)&&e.followsBody(client->predicted().slot))
+            for(const auto& self:client->snapshot().characters)if(self.slot==client->predicted().slot&&self.health>0) {
+                const float blend=1.f-std::exp(-float(std::min(dt,0.25))*6.f);
+                float turn=float(self.yaw.toDouble())-look.yaw;turn-=std::round(turn);
+                look.yaw+=turn*blend;look.yaw-=std::floor(look.yaw);
+                look.pitch+=(float(self.pitch.toDouble())*0.5f-look.pitch)*blend;
+            }
         framePresses.clear();
         auto held=[&](const char* name){const auto* state=actions.state(name);return state&&state->active;};
         if (fixedSteps) accumulated=double(*fixedSteps)/config.tickRate;
@@ -1427,7 +1641,7 @@ struct App {
             if(prone)input.buttons|=actor::Prone;
             if(fireHeld||fireQueued)input.buttons|=actor::Fire;
             if(held("Crouch"))input.buttons|=actor::Crouch;
-            if(held("Sprint"))input.buttons|=actor::Sprint;
+            if(held("Sprint"))input.buttons|=config.motor.rollTicks?actor::Dash:actor::Sprint;   // hook 23: with rolls, Shift is the quick dash
             if(held("Reload"))input.buttons|=actor::Reload;
             if(config.melee.enabled){
                 if(held("Melee"))input.buttons|=actor::Melee;
@@ -1706,21 +1920,25 @@ struct App {
         remotePackets.reserve(client->snapshot().characters.size());
         for(const auto& remote:client->snapshot().characters)
             if((remote.slot!=actor.slot || (showLocalBody && remote.life==actor.life)) &&
-               (remote.health>0 || showRemoteDeathMontage(remote))) {
+               (remote.health>0 || showRemoteDeathMontage(remote)) && !extensionHidesCharacter(remote.slot,remote.pos)) {
             auto position=visual(world::relativeTo(remote.pos,origin,32));
             for(const auto& old:previousSnapshot.characters)if(old.slot==remote.slot&&old.life==remote.life&&old.health>0) {
                 auto before=visual(world::relativeTo(old.pos,origin,32));position=before+(position-before)*interpolation;break;
             }
             if(remote.slot==actor.slot)position=visual(world::relativeTo(actor.pos,origin,32));
             bool animated=false;
-            if(characterModel) {
+            const CharacterLook* body=characterLook(remote.slot);
+            if(characterModel || body) {
+                const float characterScale=body?body->scale:this->characterScale,characterHeightOffset=body?body->heightOffset:this->characterHeightOffset;
+                const render::Model* drawn=body?body->model:characterModel.get();
                 const auto found=characterEntities.find(remote.slot);
                 if(found!=characterEntities.end()) {
                     render::ModelDraw draw;
-                    draw.model=characterModel.get();
+                    draw.model=drawn;
+                    if(body)draw.outline={0.02f,0.02f,0.03f,0.02f};
                     // Snapshot owns material/node overrides for the entire
                     // ordered submit; characterModel owns the GPU resources.
-                    if(characterAppearance) {
+                    if(!body && characterAppearance) {
                         draw.materials=&characterAppearance->materials;
                         draw.nodeMaterial=&characterAppearance->nodeMaterial;
                         draw.variant=characterAppearance->variant;
@@ -1743,7 +1961,7 @@ struct App {
                         // material, geometry and Model revision identity.
                         // The native host supplies only the current resolved
                         // pose/bake, world transform and appearance overrides.
-                        const bool published=characterAppearance &&
+                        const bool published=!body && characterAppearance &&
                             characterAppearance->model==characterModel.get() &&
                             characterAppearance->packetWithBindings(
                                 packetDraw.world,{},nullptr,packet);
@@ -1756,8 +1974,8 @@ struct App {
                         } else packet.draw=packetDraw; // old unbound fallback
                         packet.id=remote.slot;
                         packet.generation=remote.life;
-                        packet.animationModel=characterModel.get();
-                        packet.animationModelGeneration=characterAppearance
+                        packet.animationModel=drawn;
+                        packet.animationModelGeneration=!body&&characterAppearance
                             ?characterAppearance->modelPublicationGeneration:0;
                         // Animation was evaluated ONCE in the host's
                         // presentation World. A published Asset may contain
@@ -1871,12 +2089,37 @@ struct App {
         }
         for(const auto& projectile:client->snapshot().projectiles){
             if(projectile.kind==4){auto r=float(config.systems.smokeRadius.toDouble());box(projectile.pos-Vec3{{},config.systems.smokeRadius,{}},{r*2,r*2,r*2},{0.65f,0.68f,0.7f,1});}
+            else if(const auto& sprite=rules["actor"]["visual"]["projectileSprite"];!projectile.kind&&sprite.isObject()) {
+                // Hook 21: a camera-facing model (a textured quad facing +Z) and a small light instead of the yellow box.
+                const auto at=visual(world::relativeTo(projectile.pos,origin,32));
+                if(const auto* model=extensionModel(device,sprite.getStr("model"))) {
+                    const auto toEye=render::normalize(cam.eye()-at);const float size=float(sprite["size"].toDouble(0.5));
+                    ::aiverse::view::Object packet;packet.id=0x45600000ull+projectile.id;packet.generation=1;packet.draw.model=model;
+                    packet.draw.world=render::mat4::translate(at)*render::mat4::rotateY(std::atan2(toEye.x,toEye.z))*render::mat4::rotateX(-std::asin(std::clamp(toEye.y,-1.f,1.f)))*render::mat4::scale({size,size,size});
+                    worldPackets.add(std::move(packet));
+                }
+                if(const auto& glow=sprite["light"];glow.isObject()) {
+                    render::PointLight lamp;lamp.pos=at;lamp.radius=float(glow["radius"].toDouble(3));lamp.intensity=float(glow["intensity"].toDouble(1));
+                    if(glow["color"].isArray())lamp.color={float(glow["color"][size_t(0)].toDouble()),float(glow["color"][size_t(1)].toDouble()),float(glow["color"][size_t(2)].toDouble())};
+                    renderer.lights.add(lamp);
+                }
+            }
             else box(projectile.pos,{0.15f,0.15f,0.15f},projectile.kind?render::float4{0.2f,0.3f,0.15f,1}:render::float4{1,0.8f,0.2f,1});
         }
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
         for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
             actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;dc.lighting=&renderer.lighting;
             uint64_t extensionModelId=0x45580000ull;
+            dc.characterAt=[&](uint8_t slot,Vec3& feet,float& yaw){
+                for(const auto& c:client->snapshot().characters)if(c.slot==slot&&c.health>0) {
+                    const bool own=slot==actor.slot;
+                    feet=own?actor.pos:c.pos;yaw=(own?sentYaw:float(c.yaw.toDouble()))*6.28318530718f;
+                    if(!own)for(const auto& old:previousSnapshot.characters)if(old.slot==slot&&old.life==c.life&&old.health>0)
+                        feet=old.pos+(c.pos-old.pos)*fromQ16(int64_t(interpolation*65536));
+                    return true;
+                }
+                return false;
+            };
             dc.placeModel=[&](const actor::ClientModelPlacement& placement){
                 const render::Model* model=extensionModel(device,placement.path);
                 if(!model)return;
@@ -1909,7 +2152,7 @@ struct App {
         std::vector<std::string> extensionLines;
         Json extensionValues=Json::object();   // hook 13b: state.ext of the HUD's on_hud_update
         for(const auto& e:actor::actorClientExtensions())if(e.hud&&extensionActive(e.name)) {
-            actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;
+            actor::ClientHudContext hc;hc.dt=float(dt);hc.tick=client->snapshot().tick;hc.slot=actor.slot;hc.observer=actor.pos;hc.dead=actor.health<=0;
             hc.line=[&extensionLines](const std::string& line){extensionLines.push_back(line);};
             hc.value=[&extensionValues](const std::string& key,double v){extensionValues.set(key,Json::number(std::isfinite(v)?v:0.0,4));};
             e.hud(hc);
@@ -2016,7 +2259,8 @@ struct App {
         if(actor.velocity.xz().lengthSq()>1_fx)gy+=std::sin(float(viewTime)*10)*3;
         if(actor.reloadUntil)gy+=45+std::sin(float(viewTime)*8)*20;
         float barrel=weapon.pellets>1?35.f:(weapon.range>=700_fx?13.f:22.f);
-        if(!localThirdPerson&&armed) {
+        // Vehicles aside, a shoulder camera squeezed against a wall hides the body for a moment: no overlay gun then either.
+        if(!localThirdPerson&&armed&&(!shoulder.enabled||actor.vehicle)) {
         draw->AddQuadFilled({gx-38,h},{gx+70,h},{gx+35,gy+45},{gx-25,gy+45},IM_COL32(44,51,59,255));
         draw->AddRectFilled({gx-barrel,gy},{gx+barrel,gy+105},IM_COL32(80,91,103,255),4);
         draw->AddRectFilled({gx-5,gy-5},{gx+5,gy+10},IM_COL32(160,175,185,255),2);
@@ -2051,8 +2295,13 @@ struct App {
             render::releaseModel(device,*characterModel);
             characterModel.reset();
         }
+
+#ifndef __EMSCRIPTEN__
+        modelQueue.shutdown();
+#endif
+        characterLooks.clear();
         for(auto& [path,model]:extensionModels)if(model)render::releaseModel(device,*model);
-        extensionModels.clear();
+        extensionModels.clear();modelTextures->shutdown(device);
         if(streamedScene)streamedScene->shutdown(device);
         localTraversal={};traversalLife=0;
         server.reset();client.reset();
@@ -2080,7 +2329,7 @@ void configureProject(App& app,const std::string& project,const actor::Project& 
     app.hapticsBlock=data.manifest["haptics"];
 }
 void openLocalAuthority(App& app) {
-    app.server=std::make_unique<net::authority::Server>(app.rules,app.map,1,app.contentReader);
+    app.server=std::make_unique<net::authority::Server>(app.rules,app.map,app.seed,app.contentReader);
     auto pair=net::makeLoopbackPair();
     app.server->attach(1,std::move(pair.first));
     app.client=std::make_unique<net::authority::Client>(app.rules,app.map,std::move(pair.second),app.contentReader);
@@ -2164,12 +2413,18 @@ std::unique_ptr<client::HostedActorClient> client::HostedActorClient::open(gfx::
 // Actor projects (game.json "module": "actor") in the one game client (apps/client/main.cpp dispatches here).
 int actorClientMain(int argc,char** argv) {
     try {
-        App app;auto engineRoot=platform::resolveEngineDir(AIVERSE_SOURCE_DIR,argv[0]);
-        app.launchDir=std::filesystem::current_path();
+#ifdef __EMSCRIPTEN__
+        // main returns before the first frame in a browser: the app lives as long as the page.
+        App& app=*new App;client::HostBoot& boot=*new client::HostBoot;
+        const std::string engineRoot;
+#else
+        App app;client::HostBoot boot;auto engineRoot=platform::resolveEngineDir(AIVERSE_SOURCE_DIR,argv[0]);
+#endif
+        app.launchDir=std::filesystem::current_path();app.seed=std::random_device{}();
         for(int i=0;i<argc;++i)app.launchArgs.push_back(i==0?std::filesystem::absolute(argv[0]).string():std::string(argv[i]));   // hook 19 restart
         size_t mapIndex=0;bool lanMode=false;
         std::string graphics;   // --gfx vulkan|gl (GraphicsSettings.h; AIVERSE_GFX wins)
-        std::string sessionTokenFile;std::string project=aiverse::platform::templatesDir(engineRoot)+"/fps_training",connect;
+        std::string sessionTokenFile,project,connect;
         for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;
 #ifndef __EMSCRIPTEN__
             else if(arg=="--lan")lanMode=true;
@@ -2179,9 +2434,14 @@ int actorClientMain(int argc,char** argv) {
 #else
             else if(arg=="--lan"||arg=="--lan-wait-ms"||arg=="--lan-label")throw std::runtime_error("--lan is not available in the browser: join by address");
 #endif
-            else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--connect udp://host:27100 | --listen | --lan [--lan-wait-ms N]] [--port N] [--session-token-file FILE] [--gfx vulkan|gl]");}
+            else if(arg=="--seed"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>18||v.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid --seed");app.seed=std::stoull(v);}
+            else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--seed N] [--connect udp://host:27100 | --listen | --lan [--lan-wait-ms N]] [--port N] [--session-token-file FILE] [--gfx vulkan|gl]");}
+        if(project.empty()) {   // a packaged game: its own content; a bare engine build: the sample
+            std::string manifest;
+            project=platform::readContentFile("game.json",manifest)?platform::contentRoot():aiverse::platform::templatesDir(engineRoot)+"/fps_training";
+        }
         project=std::filesystem::absolute(project).string();
-        std::filesystem::current_path(engineRoot);
+        if(!engineRoot.empty())std::filesystem::current_path(engineRoot);
         if(!sessionTokenFile.empty()&&(app.listen||connect.empty()))throw std::runtime_error("session token requires --connect");
         if(!connect.empty())lanMode=false;   // an explicit address wins over --lan
         if(lanMode&&app.listen)throw std::runtime_error("choose --listen or --lan");
@@ -2204,7 +2464,7 @@ int actorClientMain(int argc,char** argv) {
         cfg.graphics=graphics;platform::applyGraphicsSettings(cfg,data.manifest["graphics"],platform::name());
         // The shared loading screen (game.json "splash"; apps/client/HostBoot.h) shows while the app loads.
         client::useEngineAssets(engineRoot);
-        platform::AppCallbacks cb;client::HostBoot boot;boot.install(cb,app,data.manifest["splash"],project);
+        platform::AppCallbacks cb;boot.install(cb,app,data.manifest["splash"],project);
         return platform::run(cfg,cb);
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

@@ -153,6 +153,16 @@ void extensionCommands() {
     // Command 2 with arg 7 sets the counter record's source (pinned against the tick's own +1).
     auto set=run(40,[](Simulation& s,uint32_t i){if(i==3){command(s,1,2,7);return true;}return false;});
     CHECK(set->world().resourceConst<TestRoomState>()->counter==7&&actor::host(*set).droppedExtensionCommands()==0);
+    // Hook 22: a dead character's command is dropped, unless the extension asks for those too.
+    for(bool deadCommands:{false,true}){
+        auto e=testRoomExtension();e.deadCommands=deadCommands;actor::registerActorExtension(std::move(e));
+        auto s=simulation(rules,map);idle(*s,1);s->step();
+        auto* health=s->world().tryGet<actor::CharacterHealth>(actor::host(*s).characterEntity(*s,1));
+        CHECK(health!=nullptr);health->health=0;health->respawnAt=1000000;
+        command(*s,1,2,9);s->step();
+        CHECK((s->world().resourceConst<TestRoomState>()->counter==9)==deadCommands);
+    }
+    actor::registerActorExtension(testRoomExtension());
     // Exactly once: the same input stream resimulated from a saved state, from a serialized state and after a rollback.
     auto stream=[](Simulation& s,uint32_t at){   // commands 3 at ticks 12 and 15 (counter += 5 each), one door command
         if(at==12||at==15){command(s,1,3,5);return true;}
@@ -396,7 +406,7 @@ void extensionProjectItems() {
 // waypoints (the extension's tick advances at 1.5 m), 2 engage slot 1 and fire, 3 look at slot 1 and never fire, 4 hold (and a wall at wallAt),
 // 5 go to a point outside the sealed test room and send command 2 / arg 7 at tick 20, 6 walk to the loot and press Interact.
 // The behaviour state is one World resource (waypoint index), changed in `tick`; botGoal only reads it.
-struct GoalState { uint32_t wp=0;bool sees=false,blocked=false,wallBuilt=false; };
+struct GoalState { uint32_t wp=0;bool sees=false,blocked=false,wallBuilt=false,drives=false; };
 Vec3 goalWaypoint(uint32_t i){static const Vec3 w[3]={roomAt(-5,0.01,-20),roomAt(-5,0.01,-5),roomAt(-20,0.01,-5)};return w[i%3];}
 actor::ActorExtension goalExtension() {
     actor::ActorExtension e;e.name="test.goal";
@@ -409,6 +419,7 @@ actor::ActorExtension goalExtension() {
     };
     e.botGoal=[](actor::ActorExtensionContext& c,uint8_t slot,actor::BotGoal& out){
         const auto mode=c.map["testGoal"].getInt("mode");const auto* s=std::as_const(c.sim).world().resourceConst<GoalState>();
+        if(slot==1&&mode==8){out.active=true;out.direct=true;out.moveTo=roomAt(0,0.01,12);return true;}   // hook 20
         if(slot!=2||mode==0)return false;
         const Simulation& rs=c.sim;const auto player=actor::host(c.sim).character(rs,1).pos;
         out.active=mode!=7;
@@ -420,8 +431,9 @@ actor::ActorExtension goalExtension() {
         (void)c.rng();
         return true;
     };
+    e.drivesSlot=[](const Simulation& sim,uint8_t slot){return slot==1&&sim.world().resourceConst<GoalState>()->drives;};
     e.tick=[](actor::ActorTickContext& c){
-        auto* s=c.sim.world().resource<GoalState>();const auto mode=c.map["testGoal"].getInt("mode");
+        auto* s=c.sim.world().resource<GoalState>();s->drives=c.map["testGoal"].getInt("mode")==8;const auto mode=c.map["testGoal"].getInt("mode");
         const Simulation& rs=c.sim;const auto bot=actor::host(c.sim).character(rs,2).pos;
         if(mode==1&&(bot-goalWaypoint(s->wp)).xz().length()<=Real::fromRatio(3,2))s->wp=(s->wp+1)%3;
         s->sees=c.botSees(2,1);s->blocked=c.botPathBlocked(2);
@@ -451,6 +463,16 @@ void extensionBotGoals() {
     for(int mode:{0,7}){
         auto x=simulation(rules,mapOf("{\"mode\":"+std::to_string(mode)+"}",ahead));runTo(*x,150);
         CHECK(character(*x,2).pos==character(*stock,2).pos&&character(*x,2).yaw==character(*stock,2).yaw&&character(*x,2).shots==character(*stock,2).shots&&botBytes(*x)==botBytes(*stock));
+    }
+    // Hook 20: a slot whose player sends input is driven by the goal in mode 8 (straight to the point), and stays the player's in mode 0.
+    for(int mode:{0,8}){
+        auto x=simulation(rules,mapOf("{\"mode\":"+std::to_string(mode)+"}","[[0,0.01,0],[-100,0.01,-100]]"));
+        const auto from=character(*x,1).pos;
+        while(x->tick()<200){idle(*x,1);x->step();}
+        CHECK(character(*x,1).lastSequence>0);
+        const auto at=character(*x,1).pos;
+        if(mode==8)CHECK((at-roomAt(0,0.01,12)).xz().length()<2_fx);
+        else CHECK((at-from).xz().length()<1_fx);
     }
     // 2. Patrol over three waypoints: visited in order, within 1.5 m, and again around the loop.
     const std::string patrolMap="[[60,0.01,60],[-20,0.01,-20]]";

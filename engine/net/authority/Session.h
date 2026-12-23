@@ -15,7 +15,7 @@ constexpr uint32_t kProtocol=6;   // 6: RaceView in snapshots
 uint64_t contentId(const Json& rules,const Json& map);
 // Only the visible pose travels to other players. Contact points, control
 // input and the complete mode machine remain private to the owning player.
-enum class TraversalPose : uint8_t { None, WallRun, Grapple };
+enum class TraversalPose : uint8_t { None, WallRun, Grapple, Roll, Dash };
 struct Snapshot {
     uint32_t tick=0,ack=0;uint8_t localSlot=0;int32_t winner=0;
     std::vector<actor::CharacterSnapshot> characters;

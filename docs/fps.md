@@ -242,6 +242,7 @@ and hash exactly as before: no locomotion state, no save or network bytes.
 | Move | Input | How the host reports the world |
 |---|---|---|
 | Dash | Dash press (desktop **K**, pad RB): along the move direction, else the view | wall ahead from the side probes ends it |
+| Roll | Jump press, with `actor.motor.roll {distance, ticks, cooldownTicks, invulnerableTicks}` (metres, ticks): replaces the jump; Shift is then the dash | shots and blows miss for the first `invulnerableTicks` |
 | Wall slide / wall run | hold the move key into a wall / run along it after a jump | short side probes around the body: wall normal and collider id (same-wall reattach rule) |
 | Grapple (pull or swing) | hold Grapple (middle mouse, **J**, pad LB); release lets go | the view ray up to `grappleMaxLengthMilli`; the hit point is kept while attached |
 | Glide | hold Glide (**Space** held, pad A) while falling | — |

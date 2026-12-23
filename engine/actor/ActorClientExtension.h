@@ -60,6 +60,8 @@ struct ClientDrawContext {
     // Hook 11: static models and lights, re-submitted every frame (nothing is retained between frames except the loaded model).
     std::function<void(const ClientModelPlacement&)> placeModel;
     std::function<void(const ClientLight&)> placeLight;
+    // Hook 21: where a character is drawn this frame (feet, yaw in radians); false when it is not in the snapshot or dead.
+    std::function<bool(uint8_t slot,Vec3& feet,float& yaw)> characterAt;
     // Hook 15c: the frame's scene lighting (fog, sun, sky / ground ambient), staged before the frame renders; an extension
     // may change it every frame (e.g. no fog in space). Null in hosts without a renderer. Include engine/render/Renderer3D.h.
     render::Lighting* lighting=nullptr;
@@ -94,6 +96,7 @@ struct ClientCameraContext {
 };
 struct ClientHudContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;
+    bool dead=false;                                // the local character is down
     Vec3 observer{};
     std::function<void(const std::string&)> line;   // one HUD text line
     // Hook 13b: a named number for the project HUD's Lua (`state.ext[key]` in on_hud_update, see hook 13); the last value of a
@@ -138,6 +141,17 @@ struct ActorClientExtension {
     // Leave both empty for the engine defaults: the label "open", and a label is accepted when it is exactly "open".
     std::function<std::string()> lanLabel;
     std::function<bool(std::string_view label)> lanAccepts;
+    // Hook 21: the look of a character: a name from rules.actor.visual.looks; empty = no opinion (rules.actor.visual.look).
+    std::function<std::string(uint8_t slot)> characterLook;
+    // Hook 21: extra numeric parameters for the character's animation graph, asked once per frame and character.
+    std::function<void(uint8_t slot,const std::function<void(const char* name,float value)>& set)> characterInputs;
+    // Hook 21: true = the character is not drawn now (it is aboard something, or a cutscene does without it). Drawing only.
+    std::function<bool(uint8_t slot,const Vec3& feet)> hidesCharacter;
+    // Hook 21: true = the server drives this slot (ActorExtension::drivesSlot): the local view turns with the character.
+    std::function<bool(uint8_t slot)> followsBody;
+    // Hook 22: true = the HUD needs the mouse now (a button in ui/hud.rml, which calls the Lua function actor_command(id[,arg])
+    // to send an extension command). The pointer is freed and looking / shooting stop until it is false again.
+    std::function<bool()> wantsCursor;
 };
 namespace detail { inline std::vector<ActorClientExtension>& clientExtensionRegistry(){static std::vector<ActorClientExtension> r;return r;} }
 // Replaces a registration of the same name. Register before the client starts.

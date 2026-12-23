@@ -74,6 +74,15 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
         if(driven->interact)in.action=Action::Interact;
         if(driven->sprint)in.buttons|=Sprint;
         if(driven->crouch)in.buttons|=Crouch;
+        if(driven->evade!=BotGoal::Evade::None){   // hook 23
+            const Vec3 flat{driven->evadeDirection.x,{},driven->evadeDirection.z};
+            if(flat!=Vec3{}){
+                const auto wish=fxNormalize(flat);
+                in.forward=std::clamp(int32_t((wish.dot(direction(in.yaw,{}))*1000).floorInt()),-1000,1000);
+                in.right=std::clamp(int32_t((wish.dot(direction(in.yaw-Real::fromRatio(1,4),{}))*1000).floorInt()),-1000,1000);
+                in.buttons|=driven->evade==BotGoal::Evade::Roll?Jump:Dash;
+            }
+        }
     };
     if(driven&&driven->command)pendingCommands_.push_back({a.slot,*driven->command,driven->commandArg.value_or(uint16_t(0))});
     lib::bots::ActorState bot;if(const auto* memory=w.tryGet<BotMemory>(a.entity);!memory||!lib::bots::loadFps(memory->bytes,bot))bot={};

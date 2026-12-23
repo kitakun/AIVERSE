@@ -166,7 +166,7 @@ void ActorHost::tickExtensions(Simulation& sim) {
     auto pending=std::move(pendingCommands_);pendingCommands_.clear();
     for(const auto& p:pending){
         bool accepted=false;
-        for(auto& e:extensions_)if(e.onCommand&&std::find(e.commands.begin(),e.commands.end(),p.id)!=e.commands.end()){
+        for(auto& e:extensions_)if(e.onCommand&&(!p.dead||e.deadCommands)&&std::find(e.commands.begin(),e.commands.end(),p.id)!=e.commands.end()){
             accepted=true;ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.onCommand(ctx,p.slot,p.id,p.arg);
         }
         if(!accepted)++droppedCommands_;
