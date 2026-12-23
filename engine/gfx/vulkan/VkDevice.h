@@ -9,6 +9,7 @@
 #include <deque>
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -332,7 +333,7 @@ public:
     bool warmPipelineColor(PipelineHandle h, PixelFormat format) override {
         return warmPipelineColorStatus(h, format) != PipelineColorWarmStatus::Pending;
     }
-    PipelineBuildStats pipelineBuildStats() const override { return buildStats_; }
+    PipelineBuildStats pipelineBuildStats() const override { auto s = buildStats_; s.pending = building_->load(); return s; }
     // Persistent VkPipelineCache + SPIR-V program cache folder (createVulkanDevice sets a per-user
     // default for windowed desktop devices; AIVERSE_VK_CACHE_DIR overrides, "off" disables).
     void setPipelineCacheDirectory(const std::string& dir) { cacheDir_ = dir; }
@@ -578,6 +579,8 @@ private:
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
     std::string cacheDir_, pipelineCachePath_;
     PipelineBuildStats buildStats_;
+    // Pipelines a worker is busy with. Not the ones nobody asked for again: those are taken when they are drawn next.
+    std::shared_ptr<std::atomic<uint32_t>> building_ = std::make_shared<std::atomic<uint32_t>>(0u);
     void createPipelineCache();     // init: from <cacheDir_>/pipelines-<vendor>-<device>.bin when it matches this GPU
     void savePipelineCache();       // teardown, before vkDestroyPipelineCache
     struct PassConfig {

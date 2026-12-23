@@ -715,7 +715,6 @@ bool VulkanDevice::takeFinishedPipeline(VPipeline& p, VPipeline::Variant& v, boo
         std::fprintf(stderr, "[gfx] Vulkan pipeline %s failed\n", p.desc.label ? p.desc.label : "");
     }
     v.pending.reset();
-    --buildStats_.pending;
     return true;
 }
 
@@ -848,7 +847,9 @@ VkPipeline VulkanDevice::pipelineFor(
         static std::counting_semaphore<64> slots(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 2, 8));
         PipelineBuild* job = build.get();   // the variant keeps it alive until the result was taken
         try {
-            job->result = std::async(std::launch::async, [job, device = device_, cache = pipelineCache_]() -> VkPipeline {
+            ++*building_;
+            job->result = std::async(std::launch::async, [job, device = device_, cache = pipelineCache_, building = building_]() -> VkPipeline {
+                struct Done { std::atomic<uint32_t>& count; ~Done() { --count; } } done{*building};
                 slots.acquire();
                 struct Release { ~Release() { slots.release(); } } release;
                 if (job->compiles) {
@@ -869,10 +870,10 @@ VkPipeline VulkanDevice::pipelineFor(
                 VkPipeline made = VK_NULL_HANDLE;
                 return vkCreateGraphicsPipelines(device, cache, 1, &job->ci, nullptr, &made) == VK_SUCCESS ? made : VkPipeline(VK_NULL_HANDLE);
             });
-            ++buildStats_.pending;
             p.variants.push_back({key, VK_NULL_HANDLE, colorCount, formats, samples, resolveMask, build});
             return VK_NULL_HANDLE;
         } catch (const std::system_error&) {   // no thread to be had
+            --*building_;
             if (job->compiles) return VK_NULL_HANDLE;
         }
     }
