@@ -18,6 +18,7 @@
 #ifndef __EMSCRIPTEN__
 #include "engine/net/LanDiscovery.h"
 #endif
+#include "engine/pulse/PlatformTiming.h"
 #include "engine/platform/Platform.h"
 #include "engine/platform/GraphicsSettings.h"
 #include "apps/client/HostBoot.h"
@@ -637,7 +638,14 @@ struct App {
                     frames.clear();
                 }
             }
-            start=mark=now;parts.clear();
+            start=mark=now;parts.clear();pulse::platformTiming.enabled=true;pulse::platformTiming.ms={};
+        }
+        // What the device waited for inside the last part: the GPU to finish an older frame, or the screen.
+        void waits(){
+            if(!setting)return;
+            using Phase=pulse::Phase;
+            for(const auto& [phase,name]:{std::pair{Phase::FrameSlot,"(gpu wait)"},std::pair{Phase::Present,"(present)"},std::pair{Phase::Drawable,"(screen wait)"}})
+                parts.emplace_back(name,pulse::platformTiming.ms[size_t(phase)]);
         }
         void part(const char* name){if(!setting)return;const auto now=Clock::now();parts.emplace_back(name,ms(now-mark));mark=now;}
     } frameLog;
@@ -653,7 +661,7 @@ struct App {
 #else
         const auto start=std::chrono::steady_clock::now();
         render::AsyncModelCpuQueue::Prepared ready;
-        while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(opening?25:4)&&modelQueue.pollReady(ready)) {
+        while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(opening?8:4)&&modelQueue.pollReady(ready)) {
             const std::string path=ready.source.substr(projectRoot.size()+1);
             if(ready.model&&!render::uploadModel(device,*ready.model)){render::releaseModel(device,*ready.model);ready.model.reset();}
             if(!ready.model)std::fprintf(stderr,"actor client: model %s did not load%s%s\n",path.c_str(),ready.warnings.empty()?"":": ",ready.warnings.empty()?"":ready.warnings.back().c_str());
@@ -2543,7 +2551,7 @@ struct App {
         gui.render();device.endPass();
         frameLog.part("draw");
         device.endFrame();
-        frameLog.part("submit");
+        frameLog.part("submit");frameLog.waits();
         horizonFrameTiming.finish(streamedScene.get(),frameStarted);
     }
     void shutdown(gfx::Device& device) {

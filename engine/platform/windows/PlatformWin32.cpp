@@ -10,6 +10,7 @@
 #endif
 #include "../../gfx/gl/WglWindow.h"
 
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <chrono>
@@ -80,6 +81,53 @@ Key mapVK(WPARAM vk, LPARAM lp) {
         default: return Key::Unknown;
     }
 }
+
+// Starts every frame right after a refresh of the screen. Without it a frame that waited for the screen is followed by one that does not:
+// 60 frames a second in pairs of 30 and 3 ms. The compositor says when the refreshes are, so the frames never drift against them.
+// AIVERSE_FRAME_PACE=0 turns it off.
+class FramePacer {
+public:
+    explicit FramePacer(bool wanted) {
+        const char* off = std::getenv("AIVERSE_FRAME_PACE");
+        if (!wanted || (off && *off == '0')) return;
+        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) timing_ = reinterpret_cast<Timing>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo"));
+        if (timing_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, Windows 10 1803 */, TIMER_ALL_ACCESS);
+        QueryPerformanceFrequency(&frequency_);
+    }
+    ~FramePacer() { if (timer_) CloseHandle(timer_); }
+    FramePacer(const FramePacer&) = delete;
+    FramePacer& operator=(const FramePacer&) = delete;
+    // Before a frame.
+    void wait() {
+        if (!timer_) return;
+        if (frames_++ % 30 == 0) {
+            DWM_TIMING_INFO info{};
+            info.cbSize = sizeof info;
+            period_ = 0;   // no answer: no wait
+            if (SUCCEEDED(timing_(nullptr, &info))) { refresh_ = int64_t(info.qpcVBlank); period_ = int64_t(info.qpcRefreshPeriod); }
+        }
+        if (period_ > frequency_.QuadPart / 1000 && period_ < frequency_.QuadPart / 20) {
+            const int64_t begin = refresh_ + frequency_.QuadPart / 2000;   // half a millisecond after one
+            const int64_t earliest = last_ + period_ / 2;
+            const int64_t steps = (earliest - begin) / period_ + (earliest > begin ? 1 : 0);
+            const int64_t left = begin + steps * period_ - now();
+            if (left > frequency_.QuadPart / 5000) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(left * 10000000 / frequency_.QuadPart);
+                if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer_, 100);
+            }
+        }
+        last_ = now();
+    }
+private:
+    using Timing = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+    static int64_t now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+    Timing timing_ = nullptr;
+    HANDLE timer_ = nullptr;
+    LARGE_INTEGER frequency_{};
+    int64_t last_ = 0, refresh_ = 0, period_ = 0;
+    uint64_t frames_ = 0;
+};
 
 void updateSize() {
     auto& S = state();
@@ -343,7 +391,15 @@ int run(const AppConfig& cfgIn, AppCallbacks cb) {
     const detail::CaptureRequest capture = detail::captureRequestFromEnv();
     detail::FrameClock clock(capture.active());
     long frameNo = 0;
+    // Windows schedules this thread like a media player's: other programs that work hard do not make a frame miss the screen.
+    if (HMODULE avrt = LoadLibraryW(L"avrt.dll")) {
+        using Join = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+        DWORD task = 0;
+        if (const auto join = reinterpret_cast<Join>(GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW"))) join(L"Games", &task);
+    }
+    FramePacer pacer(!capture.active());
     while (!S.quit) {
+        pacer.wait();
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) S.quit = true;
