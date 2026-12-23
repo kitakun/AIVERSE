@@ -571,6 +571,85 @@ void clientDrawPlacements() {
     CHECK(models==1&&lights==2&&path=="content/a.glb"&&scale.x==2&&scale.y==3&&scale.z==4&&cone==90);
     std::puts("actor client static models and lights passed");
 }
+// Hooks 27, 28 and 30: running order, project files, shot reports, damage, gravity zones and table differences.
+std::vector<std::string> orderLog;std::vector<actor::ActorShot> shotLog;std::string fileText;
+actor::ActorExtension plainExtension(std::string name,std::vector<std::string> after) {
+    actor::ActorExtension e;e.name=name;e.after=std::move(after);
+    e.wants=[](const Json&,const Json& map){return map["plainTest"].isObject();};
+    e.setup=[name](actor::ActorSetupContext& c){
+        orderLog.push_back(name);
+        if(name!="plain.b")return;
+        fileText.clear();c.readFile("data/one.json",fileText);std::string none;CHECK(!c.readFile("data/none.json",none));
+        CHECK(!c.damage(0,1,5));
+    };
+    if(name=="plain.b"){
+        e.onShot=[](actor::ActorExtensionContext&,const actor::ActorShot& s){shotLog.push_back(s);};
+        e.commands={77,78};
+        e.onCommand=[](actor::ActorExtensionContext& c,uint8_t slot,uint16_t id,uint16_t arg){
+            if(id==77){CHECK(c.damage(slot,uint8_t(arg),30));CHECK(!c.damage(slot,9,30)&&!c.damage(slot,uint8_t(arg),0));}
+            else CHECK(c.setGravityZone(5,{roomAt(-20,-1,-20),roomAt(20,30,20)},Real::fromRatio(int64_t(arg),100)));
+        };
+    }
+    return e;
+}
+void extensionServices() {
+    static actor::ActorExtensionRegistrar a(plainExtension("plain.a",{"plain.c","not.active"})),b(plainExtension("plain.b",{})),c(plainExtension("plain.c",{"plain.b"}));
+    auto rules=roomRules();auto map=roomMap("",R"([{"team":1},{"team":2}])","[[0,0.01,8],[0,0.01,0]]");map.set("plainTest",Json::object());
+    const auto order=actor::actorExtensionsFor(rules,map);
+    CHECK(order.size()==3&&order[0].name=="plain.b"&&order[1].name=="plain.c"&&order[2].name=="plain.a");
+    {   // a cycle is an error, not an arbitrary order
+        auto cyclic=plainExtension("plain.b",{"plain.a"});actor::registerActorExtension(cyclic);
+        bool threw=false;try{(void)actor::actorExtensionsFor(rules,map);}catch(const std::logic_error&){threw=true;}CHECK(threw);
+        actor::registerActorExtension(plainExtension("plain.b",{}));
+    }
+    int reads=0;
+    const world::AssetReader reader=[&](const std::string& path,std::string& out){++reads;if(path!="data/one.json")return false;out="{}";return true;};
+    orderLog.clear();
+    net::authority::Server server(rules,map,1,reader);
+    CHECK((orderLog==std::vector<std::string>{"plain.b","plain.c","plain.a"})&&fileText=="{}"&&reads==2);
+    auto pair=net::makeLoopbackPair({30,8,42});CHECK(server.attach(1,std::move(pair.first)));
+    net::authority::Client client(rules,map,std::move(pair.second),reader);CHECK(reads==4);
+    uint64_t now=0;uint32_t action=0;
+    auto pump=[&](uint64_t ms,uint32_t buttons=0){
+        for(const auto until=now+ms;now<until;now+=5){
+            client.poll(now);server.poll(now);
+            if(now%20==0){
+                actor::Input i;i.yaw=Real::fromRatio(1,2);i.buttons=buttons;
+                if(action){i.action=actor::Action::Extension;i.argument=action;action=0;}
+                client.submit(i);server.step();
+            }
+        }
+    };
+    pump(600);CHECK(client.ready());
+    // Shots: one report per shot, from the shooter's eye to the character it hit.
+    shotLog.clear();pump(40,actor::Fire);pump(400);
+    CHECK(!shotLog.empty()&&shotLog[0].source==1&&shotLog[0].damage>0&&shotLog[0].from.z>roomAt(0,0,7).z&&shotLog[0].to.z<roomAt(0,0,1).z&&shotLog[0].to.z>roomAt(0,0,-1).z);
+    pump(400);
+    // Damage: through the usual path, so health falls by the amount.
+    const auto health=character(server.simulation(),2).health;CHECK(health>30);
+    action=actor::packExtensionCommand(77,2);pump(400);CHECK(character(server.simulation(),2).health==health-30);
+    // Gravity zone: a jump rises much higher, and the client predicts it.
+    auto jump=[&]{Real top{};pump(40,actor::Jump);for(int i=0;i<60;++i){pump(20);top=fxMax(top,character(server.simulation(),1).pos.y);}
+        pump(3000);return top;};
+    const Real normal=jump();
+    action=actor::packExtensionCommand(78,25);pump(400);
+    CHECK(client.extensionTable().gravity.size()==1&&client.extensionTable().gravity.at(5).scale==Real::fromRatio(1,4));
+    const Real high=jump();CHECK(high>normal*2);
+    CHECK((client.predicted().pos-character(server.simulation(),1).pos).lengthSq()<Real::fromRatio(1,100));
+    const auto saved=server.simulation().serialize();const auto sum=server.simulation().checksum();
+    auto twin=simulation(rules,map);CHECK(twin->deserialize(saved)&&twin->checksum()==sum);
+    action=actor::packExtensionCommand(78,100);pump(400);CHECK(client.extensionTable().gravity.empty());
+    // Differences: small, exact, and refused for a table they do not belong to.
+    actor::ActorExtensionTable from,to;
+    for(uint32_t i=0;i<2000;++i)from.boxes[actor::kExtensionColliderBase+i]={roomAt(i,0,0),roomAt(i+1,1,1)};
+    from.next=actor::kExtensionColliderBase+2000;from.nav.push_back({{roomAt(0,0,0),roomAt(1,1,1)},roomAt(2,0,0)});
+    to=from;to.boxes.erase(actor::kExtensionColliderBase+700);to.boxes[to.next]={roomAt(0,2,0),roomAt(1,3,1)};++to.next;
+    const auto delta=actor::encodeExtensionTableDelta(from,to);auto applied=from;
+    CHECK(delta.size()<150&&actor::applyExtensionTableDelta(applied,delta));
+    CHECK(applied.next==to.next&&applied.boxes.size()==to.boxes.size()&&!applied.boxes.contains(actor::kExtensionColliderBase+700)&&applied.boxes.contains(to.next-1)&&applied.nav.size()==1);
+    CHECK(!actor::applyExtensionTableDelta(applied,delta)&&applied.next==to.next);
+    std::printf("actor extension services passed: jump %.2f m, at a quarter of the gravity %.2f m, door change %zu bytes\n",normal.toDouble(),high.toDouble(),delta.size());
+}
 void actorExtensions() {
     auto rules=roomRules();
     const std::string twoHumans=R"([{"team":1},{"team":2}])";
@@ -655,5 +734,6 @@ void actorExtensions() {
     extensionBotGoals();
     startWeaponsLoadout();
     clientDrawPlacements();
+    extensionServices();
     std::puts("actor extension hooks passed");
 }

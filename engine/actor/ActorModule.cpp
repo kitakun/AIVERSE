@@ -386,6 +386,7 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
     streamedCollision_.reset();streamManifest_=map["world"];
     if(streamManifest_.getBool("async"))world::WorldAssets::parse(streamManifest_);
     collision_.clear();spawns_.clear();bots_.clear();
+    projectFiles_=nullptr;if(const auto* files=sim.world().resourceConst<ActorProjectFiles>())projectFiles_=files->read;
     const auto& boxes=map["colliders"];
     if(!boxes.isArray()||boxes.size()>100000)throw JsonError("actor.colliders: expected at most 100000 boxes");
     uint32_t rotated=kRotatedColliderBase;
@@ -636,8 +637,9 @@ void ActorHost::tick(Simulation& sim) {
         if(sim.tick()-a.lastInputTick>config_.inputTimeout){input.forward=input.right=0;input.buttons=0;input.action=Action::None;}
         if(config_.systems.enabled)actorSystems(sim,a,input);
         if(!a.vehicle){
-            if(config_.locomotion)moveActorModes(a,*sim.world().tryGet<LocomotionBody>(a.entity),input,config_.motor,*config_.locomotion,collision_,sim.dt(),config_.worldLimit,locomotionMap_.get());
-            else moveActor(a,input,config_.motor,collision_,sim.dt(),config_.worldLimit);
+            const auto& motor=motorAt(config_.motor,gravityScale(sim,a.pos));   // hook 30
+            if(config_.locomotion)moveActorModes(a,*sim.world().tryGet<LocomotionBody>(a.entity),input,motor,*config_.locomotion,collision_,sim.dt(),config_.worldLimit,locomotionMap_.get());
+            else moveActor(a,input,motor,collision_,sim.dt(),config_.worldLimit);
             // Both motor and generic locomotion write CharacterBody directly.
             // Emit only an actual boundary change; the ledger is updated
             // later by actor.regionOwnership after grouped car movement.

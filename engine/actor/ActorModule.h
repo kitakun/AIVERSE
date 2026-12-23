@@ -150,7 +150,8 @@ public:
 
     const world::SpatialWorld& collision() const { return collision_; }
     // Hook 3 (ActorExtension.cpp): what the server replicates to player `slot`; empty without an active extension.
-    void extensionNet(const Simulation&,uint8_t slot,ActorExtensionNet& out) const;
+    // The table is the same for every slot: a server asks for it once per broadcast and skips it for the rest.
+    void extensionNet(const Simulation&,uint8_t slot,ActorExtensionNet& out,bool withTable=true) const;
     std::vector<std::string> extensionNames() const;   // active extensions in name order (index = record key >> 16)
     const std::shared_ptr<const world::LocomotionMap>& locomotionMap() const { return locomotionMap_; }
     void setContentReader(world::AssetReader);
@@ -343,6 +344,11 @@ private:
     std::vector<PendingInventory> pendingInventory_;   // transient of the tick (cleared at its start), delivered in tickExtensions()
     std::vector<Loot> setupLoot_;                      // loot extensions asked for in setup, spawned at the end of setupSystems
     bool ledgerWanted_=false;                          // some active extension has onInventoryChange
+    // Hooks 27, 28 and 30.
+    std::function<bool(const std::string&,std::string&)> projectFiles_;
+    std::vector<ActorShot> pendingShots_;bool shotsWanted_=false;   // transient of the tick, delivered in tickExtensions()
+    void noteShot(uint8_t source,Vec3 from,Vec3 to,int32_t damage,Real radius={});
+    Real gravityScale(const Simulation&,Vec3 pos) const;
     uint64_t droppedCommands_=0;                              // diagnostic only (not state): commands no extension accepted
     void hashExtensions(const Simulation&,Hasher&) const;
     bool serializeExtensions(Simulation&,Archive&);

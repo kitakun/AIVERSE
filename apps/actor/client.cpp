@@ -586,6 +586,25 @@ struct App {
         }
 #endif
     }
+    // Hook 29: a model's materials with every emissive part dark, for placements with glow = false.
+    std::map<std::string,std::vector<render::Material>> darkMaterials;
+    const std::vector<render::Material>& unlitMaterials(const std::string& path,const render::Model& model) {
+        auto& out=darkMaterials[path];
+        if(out.size()!=model.materials.size()){out=model.materials;for(auto& m:out){m.emissive={0,0,0};}}
+        return out;
+    }
+    // Hook 27: a look may live in its own file ({"file": "data/looks/x.json"}), read when a character first wears it.
+    std::map<std::string,Json> lookFiles;
+    const Json& lookDefinition(const Json& entry) {
+        const std::string file=entry.getStr("file");
+        if(file.empty())return entry;
+        const auto known=lookFiles.find(file);
+        if(known!=lookFiles.end())return known->second;
+        std::string text;Json parsed=Json::object();
+        if(!platform::readContentFile(projectRoot+"/"+file,text))std::fprintf(stderr,"actor client: look file %s not found\n",file.c_str());
+        else try{parsed=Json::parse(text);}catch(const std::exception& e){std::fprintf(stderr,"actor client: %s: %s\n",file.c_str(),e.what());}
+        return lookFiles.emplace(file,std::move(parsed)).first->second;
+    }
     // Hook 21: character looks (rules.actor.visual.looks: name -> {model, scale, heightOffset, animationGraph, montages,
     // weaponSocket}), one per character kind. Loaded on first use, or ahead of time through rules.actor.visual.preload; a
     // character keeps the box fallback until its look is ready. rules.actor.visual.look names the default look.
@@ -622,9 +641,10 @@ struct App {
         if(!defs.isObject())return;
         std::set<std::string> wanted;
         for(const auto& c:client->snapshot().characters)wanted.insert(characterLookName(c.slot));
-        for(const auto& [name,def]:defs.members()) {
+        for(const auto& [name,entry]:defs.members()) {
             auto& look=characterLooks[name];
-            if(look.graph||look.failed)continue;
+            if(look.graph||look.failed||(entry.has("file")&&!wanted.count(name)))continue;
+            const Json& def=lookDefinition(entry);
             const std::string file=def.getStr("model");
             const auto known=extensionModels.find(file);
             if(!wanted.count(name)&&(known==extensionModels.end()||!known->second))continue;   // neither in use nor preloaded
@@ -899,6 +919,8 @@ struct App {
         // Hook 26: toon materials shade the nearest lamps per pixel, with the directional shadow map as the lamps' shadow.
         if(rules["actor"]["visual"].getBool("toonLamps",false))
             renderer.lights.setToonLamps(true,render::Renderer3D::mobileGlslBackend(device)?24:47);
+        if(const auto& ramp=rules["actor"]["visual"]["toonRamp"];ramp.isObject())   // hook 29
+            renderer.lights.setToonRamp(float(ramp["steps"].toDouble(4)),float(ramp["softness"].toDouble(0.05)),float(ramp["facing"].toDouble(1)),float(ramp["low"].toDouble(0.35)));
         if(!fxScene.init(device,
              [this](const std::string& p,std::string& out) {
                  return platform::readContentFile(projectRoot+"/"+p,out);
@@ -928,7 +950,7 @@ struct App {
         preloadModels();
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/lang"});
         initProjectHud(device);   // after the language table: "@key" texts are translated while the document loads
-        Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());sim.setup(rules,map);
+        Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());actor::provideProjectFiles(sim,contentReader);sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
         rotatedBoxes.clear();hiddenColliders.clear();cameraIgnoredColliders.clear();mapHasRotatedBoxes=false;
         // "hidden": true (hook 12): collision only, never drawn by the game view (art comes from models; the editor still shows it).
@@ -2154,6 +2176,7 @@ struct App {
                 packet.draw.model=model;
                 packet.draw.world=render::mat4::trs(visual(world::relativeTo(placement.position,origin,32)),placement.rotation,placement.scale);
                 packet.draw.outline=placement.outline;packet.draw.tint=placement.tint;
+                if(!placement.glow)packet.draw.materials=&unlitMaterials(placement.path,*model);
                 worldPackets.add(std::move(packet));
             };
             dc.placeLight=[&](const actor::ClientLight& light){
@@ -2161,6 +2184,8 @@ struct App {
                 lamp.pos=visual(world::relativeTo(light.position,origin,32));
                 lamp.radius=light.radius;lamp.color=light.color;lamp.intensity=light.intensity;
                 if(light.coneDegrees>0)lamp.makeSpot(light.direction,light.coneDegrees);
+                lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;
+                if(light.room){const auto lo=visual(world::relativeTo(light.room->min,origin,32)),hi=visual(world::relativeTo(light.room->max,origin,32));lamp.room={lo.x,lo.z,hi.x,hi.z};}
                 renderer.lights.add(lamp);
             };
             e.draw(dc);

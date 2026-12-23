@@ -43,6 +43,7 @@ struct ClientModelPlacement {
     render::float3 scale{1,1,1};
     render::float4 tint{1,1,1,1};      // hook 25: multiplies the model's colours (linear; above 1 brightens dark paint), a = opacity
     render::float4 outline{0,0,0,0};   // hook 15: ink outline, rgb (linear) + width in world units; w = 0: none
+    bool glow=true;                    // hook 29: false = the model's emissive parts are dark (a lamp without power)
 };
 // A light for this frame (hook 11). A spot has coneDegrees > 0 and shines along `direction`.
 struct ClientLight {
@@ -51,6 +52,10 @@ struct ClientLight {
     float radius=8,intensity=1;
     render::float3 direction{0,-1,0};
     float coneDegrees=0;
+    // Hook 29, toon lamps: half sizes (x, z) of a square ceiling panel (0,0 = a point), and the room the light cannot leave
+    // (world; only x and z count). Without a room the light passes walls.
+    float panelX=0,panelZ=0;
+    std::optional<world::Bounds> room;
 };
 struct ClientDrawContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;

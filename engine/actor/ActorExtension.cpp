@@ -18,7 +18,23 @@ std::vector<ActorExtension> actorExtensionsFor(const Json& rules,const Json& map
     std::vector<ActorExtension> out;
     for(const auto& e:registry())if(!e.wants||e.wants(rules,map))out.push_back(e);
     std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.name<b.name;});
-    return out;
+    // Hook 27: of the extensions whose predecessors all ran, the first by name goes next.
+    std::vector<ActorExtension> ordered;ordered.reserve(out.size());
+    const auto waits=[&](const ActorExtension& e){return std::any_of(out.begin(),out.end(),[&](const ActorExtension& o){return std::find(e.after.begin(),e.after.end(),o.name)!=e.after.end();});};
+    while(!out.empty()){
+        const auto next=std::find_if(out.begin(),out.end(),[&](const ActorExtension& e){return !waits(e);});
+        if(next==out.end())throw std::logic_error("actor extension: the 'after' lists form a cycle through "+out.front().name);
+        ordered.push_back(std::move(*next));out.erase(next);
+    }
+    return ordered;
+}
+Real gravityScaleAt(const std::map<uint32_t,ActorGravityZone>& zones,Vec3 p) {
+    for(const auto& [id,z]:zones){const auto& b=z.bounds;
+        if(p.x>=b.min.x&&p.x<=b.max.x&&p.y>=b.min.y&&p.y<=b.max.y&&p.z>=b.min.z&&p.z<=b.max.z)return z.scale;}
+    return 1_fx;
+}
+void provideProjectFiles(Simulation& sim,std::function<bool(const std::string&,std::string&)> read) {
+    if(read)sim.world().setResource<ActorProjectFiles>(ActorProjectFiles{std::move(read)});
 }
 // ---------------------------------------------------------------- context
 uint32_t ActorExtensionContext::tick() const { return sim.tick(); }
@@ -39,6 +55,21 @@ uint32_t ActorExtensionContext::spawnLoot(Vec3 pos,int32_t itemId,int32_t count)
 bool ActorExtensionContext::removeLoot(uint32_t id) { return !setup_&&host_.removeExtensionLoot(sim,id); }
 bool ActorExtensionContext::botSees(uint8_t slot,uint8_t other) const { return !setup_&&host_.botSees(sim,slot,other); }
 bool ActorExtensionContext::botPathBlocked(uint8_t slot) const { return !setup_&&host_.botPathBlocked(sim,slot); }
+bool ActorExtensionContext::readFile(const std::string& path,std::string& out) const { return host_.projectFiles_&&host_.projectFiles_(path,out); }
+bool ActorExtensionContext::damage(uint8_t source,uint8_t target,int32_t amount) {
+    if(setup_||amount<=0||!target||target>host_.characterCount(sim)||source>host_.characterCount(sim))return false;
+    auto victim=host_.character(sim,target);
+    if(victim.health<=0)return false;
+    host_.damage(sim,source,victim,amount);return true;
+}
+bool ActorExtensionContext::setGravityZone(uint32_t id,world::Bounds b,Real scale) {
+    auto* table=sim.world().resource<ActorExtensionBoxes>();
+    if(!table)return false;
+    if(scale==1_fx)return table->gravity.erase(id)>0;
+    if(scale<Real::fromRatio(1,20)||scale>4_fx||!(b.min.x<b.max.x&&b.min.y<b.max.y&&b.min.z<b.max.z))return false;
+    if(table->gravity.size()>=1024&&!table->gravity.contains(id))return false;
+    table->gravity[id]={b,scale};return true;
+}
 // ---------------------------------------------------------------- host
 uint32_t ActorHost::addExtensionBox(Simulation& sim,world::Bounds b) {
     auto* table=sim.world().resource<ActorExtensionBoxes>();
@@ -96,6 +127,14 @@ bool ActorHost::removeExtensionLoot(Simulation& sim,uint32_t id) {
     }
     return false;
 }
+void ActorHost::noteShot(uint8_t source,Vec3 from,Vec3 to,int32_t damage,Real radius) {
+    if(shotsWanted_&&pendingShots_.size()<4096)pendingShots_.push_back({source,from,to,damage,radius});
+}
+Real ActorHost::gravityScale(const Simulation& sim,Vec3 pos) const {
+    if(extensions_.empty())return 1_fx;
+    const auto* table=sim.world().resourceConst<ActorExtensionBoxes>();
+    return table&&!table->gravity.empty()?gravityScaleAt(table->gravity,pos):1_fx;
+}
 void ActorHost::noteInventory(uint8_t slot,int32_t item,int32_t delta,InventoryReason reason) {
     if(ledgerWanted_&&isProjectItem(item)&&delta&&pendingInventory_.size()<4096)pendingInventory_.push_back({slot,item,delta,reason});
 }
@@ -148,8 +187,8 @@ void ActorHost::setupExtensions(Simulation& sim,const Json& rules,const Json& ma
     extensions_=actorExtensionsFor(rules,map);
     firstExtensionRegion_=buildingRegions_.size();setupRegionCount_=0;tickRegionIds_.clear();
     extensionRules_.reset();extensionMap_.reset();
-    setupLoot_.clear();pendingInventory_.clear();ledgerWanted_=false;
-    for(const auto& e:extensions_)ledgerWanted_|=bool(e.onInventoryChange);
+    setupLoot_.clear();pendingInventory_.clear();ledgerWanted_=false;pendingShots_.clear();shotsWanted_=false;
+    for(const auto& e:extensions_){ledgerWanted_|=bool(e.onInventoryChange);shotsWanted_|=bool(e.onShot);}
     if(extensions_.empty())return;
     if(streamManifest_.getBool("async"))throw JsonError("actor extensions: not supported with an async world stream");
     extensionRules_=std::make_shared<const Json>(rules);extensionMap_=std::make_shared<const Json>(map);
@@ -162,6 +201,9 @@ void ActorHost::tickExtensions(Simulation& sim) {
     // Hook 7: inventory changes of this tick, before the commands and every tick.
     auto changes=std::move(pendingInventory_);pendingInventory_.clear();
     for(const auto& c:changes)for(auto& e:extensions_)if(e.onInventoryChange){ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.onInventoryChange(ctx,c.slot,c.item,c.delta,c.reason);}
+    // Hook 28.
+    auto shots=std::move(pendingShots_);pendingShots_.clear();
+    for(const auto& s:shots)for(auto& e:extensions_)if(e.onShot){ActorTickContext ctx(*this,sim,*extensionRules_,*extensionMap_,false);e.onShot(ctx,s);}
     // Hook 4: commands consumed from the characters' stored inputs earlier in this tick, before any extension tick.
     auto pending=std::move(pendingCommands_);pendingCommands_.clear();
     for(const auto& p:pending){
@@ -191,6 +233,10 @@ void ActorHost::hashExtensions(const Simulation& sim,Hasher& hash) const {
             }
         }
     }
+    if(const auto* table=sim.world().resourceConst<ActorExtensionBoxes>();table&&!table->gravity.empty()){
+        hash.u64(table->gravity.size());
+        for(const auto& [id,z]:table->gravity){hash.u32(id);hash.v3(z.bounds.min);hash.v3(z.bounds.max);hash.fx(z.scale);}
+    }
     for(const auto& e:extensions_){hash.str(e.name);if(e.hashState)e.hashState(sim,hash);}
 }
 // ---------------------------------------------------------------- replication (hook 3)
@@ -203,10 +249,51 @@ bool ActorRecordSink::put(uint16_t id,std::string_view bytes) {
 std::vector<std::string> ActorHost::extensionNames() const {
     std::vector<std::string> names;for(const auto& e:extensions_)names.push_back(e.name);return names;
 }
-void ActorHost::extensionNet(const Simulation& sim,uint8_t slot,ActorExtensionNet& out) const {
+namespace {
+void encodeGravity(Archive& a,const std::map<uint32_t,ActorGravityZone>& zones) {
+    a.count(zones.size(),32);
+    for(const auto& [id,z]:zones){uint32_t i=id;auto lo=z.bounds.min,hi=z.bounds.max;auto s=z.scale;a(i);io(a,lo);io(a,hi);a(s);}
+}
+bool decodeGravity(Archive& a,std::map<uint32_t,ActorGravityZone>& zones) {
+    const uint32_t n=a.count(0,32);
+    if(!a.ok()||n>1024)return false;
+    zones.clear();
+    for(uint32_t k=0;k<n;++k){uint32_t id=0;ActorGravityZone z;a(id);io(a,z.bounds.min);io(a,z.bounds.max);a(z.scale);if(!a.ok()||!zones.emplace(id,z).second)return false;}
+    return true;
+}
+}
+std::string encodeExtensionTableDelta(const ActorExtensionTable& from,const ActorExtensionTable& to) {
+    std::string out;Archive a(&out);uint8_t version=kExtensionRecordVersion;a(version);uint32_t next=to.next;a(next);
+    std::vector<uint32_t> gone;std::vector<std::pair<uint32_t,world::Bounds>> added;
+    for(const auto& [id,b]:from.boxes)if(const auto it=to.boxes.find(id);it==to.boxes.end()||!sameBounds(it->second,b))gone.push_back(id);
+    for(const auto& [id,b]:to.boxes)if(const auto it=from.boxes.find(id);it==from.boxes.end()||!sameBounds(it->second,b))added.emplace_back(id,b);
+    a.count(gone.size(),4);for(auto id:gone)a(id);
+    a.count(added.size(),28);for(auto& [id,b]:added){a(id);io(a,b.min);io(a,b.max);}
+    a.count(to.nav.size(),28);for(auto r:to.nav){io(a,r.bounds.min);io(a,r.bounds.max);io(a,r.door);}
+    encodeGravity(a,to.gravity);
+    return out;
+}
+bool applyExtensionTableDelta(ActorExtensionTable& table,const std::string& bytes) {
+    Archive a(bytes);uint8_t version=0;a(version);
+    if(!a.ok()||version!=kExtensionRecordVersion)return false;
+    ActorExtensionTable t=table;a(t.next);
+    const uint32_t gone=a.count(0,4);if(!a.ok()||gone>t.boxes.size())return false;
+    for(uint32_t k=0;k<gone;++k){uint32_t id=0;a(id);if(!a.ok()||!t.boxes.erase(id))return false;}
+    const uint32_t added=a.count(0,28);if(!a.ok()||added>100000)return false;
+    for(uint32_t k=0;k<added;++k){
+        uint32_t id=0;world::Bounds b;a(id);io(a,b.min);io(a,b.max);
+        if(!a.ok()||id<kExtensionColliderBase||id>=kExtensionColliderEnd||id>=t.next||!t.boxes.emplace(id,b).second)return false;
+    }
+    const uint32_t nav=a.count(0,28);if(!a.ok()||nav>4096)return false;
+    t.nav.clear();
+    for(uint32_t k=0;k<nav;++k){ActorExtensionNav r;io(a,r.bounds.min);io(a,r.bounds.max);io(a,r.door);if(!a.ok())return false;t.nav.push_back(r);}
+    if(!decodeGravity(a,t.gravity)||a.remaining())return false;
+    table=std::move(t);return true;
+}
+void ActorHost::extensionNet(const Simulation& sim,uint8_t slot,ActorExtensionNet& out,bool withTable) const {
     out={};
     if(extensions_.empty())return;
-    {
+    if(withTable){
         Archive a(&out.table);uint8_t version=kExtensionRecordVersion;a(version);
         ActorExtensionBoxes none;const auto* t=sim.world().resourceConst<ActorExtensionBoxes>();if(!t)t=&none;
         uint32_t next=t->next;a(next);
@@ -215,6 +302,7 @@ void ActorHost::extensionNet(const Simulation& sim,uint8_t slot,ActorExtensionNe
         const size_t first=std::min(firstExtensionRegion_,buildingRegions_.size());
         a.count(buildingRegions_.size()-first,28);
         for(size_t i=first;i<buildingRegions_.size();++i){auto lo=buildingRegions_[i].bounds.min,hi=buildingRegions_[i].bounds.max,door=buildingRegions_[i].door;io(a,lo);io(a,hi);io(a,door);}
+        encodeGravity(a,t->gravity);
     }
     for(size_t i=0;i<extensions_.size()&&i<4096;++i){
         if(!extensions_[i].encodeRecords)continue;
@@ -235,7 +323,7 @@ bool decodeExtensionTable(const std::string& bytes,ActorExtensionTable& out) {
     const uint32_t m=a.count(0,28);
     if(!a.ok()||m>4096)return false;
     for(uint32_t k=0;k<m;++k){ActorExtensionNav r;io(a,r.bounds.min);io(a,r.bounds.max);io(a,r.door);if(!a.ok())return false;t.nav.push_back(r);}
-    if(!a.ok()||a.remaining())return false;
+    if(!a.ok()||!decodeGravity(a,t.gravity)||a.remaining())return false;
     out=std::move(t);return true;
 }
 bool ActorHost::serializeExtensions(Simulation& sim,Archive& archive) {
@@ -264,6 +352,7 @@ bool ActorHost::serializeExtensions(Simulation& sim,Archive& archive) {
             if(id<=setupRegionCount_||id>setupRegionCount_+table.regionsDeclared||!table.regions.emplace(id,r).second)return false;
         }
     }
+    if(archive.writing())encodeGravity(archive,table.gravity);else if(!decodeGravity(archive,table.gravity))return false;
     if(!archive.writing())for(const auto& [id,b]:list){
         if(id<kExtensionColliderBase||id>=kExtensionColliderEnd||id>=table.next||!table.boxes.emplace(id,b).second)return false;
     }

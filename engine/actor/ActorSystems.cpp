@@ -176,7 +176,7 @@ bool ActorHost::traceShot(Simulation& sim,uint8_t source,Vec3 eye,Vec3 delta,int
         else {best=entry;victim=0;vehicleId=0;blocked=true;}
     }
     if(projectile){projectile->penetration=penetration;projectile->damage=amount;}
-    auto point=eye+delta*best;sim.emit({1,source,{}, {},victim,point});
+    auto point=eye+delta*best;sim.emit({1,source,{}, {},victim,point});noteShot(source,eye,point,amount);
     if(vehicleId){damageVehicle(sim,source,vehicleId,amount);return true;}
     if(!victim)return blocked;
     bool head=false;
@@ -365,7 +365,7 @@ bool ActorHost::stepOrdinaryProjectile(Simulation& sim,Projectile& p) {
                          config_.weapons[p.weapon],nullptr,&p);
         p.pos+=delta;
         p.remaining-=length;
-        p.velocity.y-=config_.weapons[p.weapon].bulletGravity*sim.dt();
+        p.velocity.y-=config_.weapons[p.weapon].bulletGravity*gravityScale(sim,p.pos)*sim.dt();
         remove|=p.remaining<=Real{}||now>=p.expires;
     } else if(p.kind==4) {
         remove=now>=p.expires;
@@ -379,6 +379,7 @@ bool ActorHost::stepOrdinaryProjectile(Simulation& sim,Projectile& p) {
             p.expires=now+c.smokeTicks;
             p.velocity={};
         } else {
+            if(p.kind==1)noteShot(p.owner,p.pos,p.pos,100,c.blastRadius);   // hook 28
             for(size_t k=1;k<=characterCount(sim);++k){
                 auto target=character(sim,uint8_t(k));
                 if(target.health<=0)continue;

@@ -2,7 +2,7 @@
 // Actor host extension hooks (private fork, branch spacedudes/actor-hooks).
 //
 // A project registers stateless ActorExtension records (static initialisation, ActorExtensionRegistrar). The actor host
-// runs every extension whose wants(rules,map) is true, in ascending name order:
+// runs every extension whose wants(rules,map) is true, in ascending name order (hook 27: an extension may ask to run after others):
 //   setup  once, after map colliders and generated buildings exist and before spawns, bots and navmeshes are built
 //   tick   once per authoritative tick, after the "actor" system, at the tick boundary (no actor system is iterating)
 //   onCommand  player commands (hook 4, below), delivered at the same tick boundary just before every extension's tick
@@ -29,11 +29,22 @@ constexpr uint32_t kExtensionColliderBase=0x60000000,kExtensionColliderEnd=0x700
 // A nav region declared (or removed) at tick time lives in the same resource; regions declared in setup are not state (setup
 // is re-run on every host) and keep their ids 1..N, tick-time ids continue from N+1 and are never reused.
 struct ActorExtensionRegion { world::Bounds bounds;Vec3 door{}; };
+// Hook 30: a volume with its own gravity (rules.actor.motor.gravity * scale). Characters inside it (feet), shells and grenades use it;
+// the client gets it with the box table and predicts with the same numbers. Overlapping zones: the lowest id wins.
+struct ActorGravityZone { world::Bounds bounds;Real scale=1_fx; };
+Real gravityScaleAt(const std::map<uint32_t,ActorGravityZone>& zones,Vec3 pos);
+// Hook 27: how project extensions read the project's files (one file per item, room or behaviour, loaded when first needed).
+// Whoever builds a Simulation sets this World resource before Simulation::setup; the host takes it from there. Not state.
+struct ActorProjectFiles { std::function<bool(const std::string& path,std::string& out)> read; };
+void provideProjectFiles(Simulation& sim,std::function<bool(const std::string&,std::string&)> read);
+// Hook 28: one shot, pellet or flight step of a projectile (from != to), or an explosion (radius > 0, from == to).
+struct ActorShot { uint8_t source=0;Vec3 from{},to{};int32_t damage=0;Real radius{}; };
 struct ActorExtensionBoxes {
     std::map<uint32_t,world::Bounds> boxes;
     uint32_t next=kExtensionColliderBase;   // ids are never reused
     uint32_t regionsDeclared=0;             // tick-time regions ever declared (0: nothing below is hashed or saved beyond a zero)
     std::map<uint32_t,ActorExtensionRegion> regions;
+    std::map<uint32_t,ActorGravityZone> gravity;   // hook 30; empty: not hashed
 };
 // What an extension may do. Setup and tick share the type; config is setup-only, rng is tick-only (see below).
 class ActorExtensionContext {
@@ -73,6 +84,15 @@ public:
     // (BotMemory decision Blocked, so the answer is saved and rolled back with the bot).
     bool botSees(uint8_t slot,uint8_t other) const;
     bool botPathBlocked(uint8_t slot) const;
+    // Hook 27: a project file (path relative to the project folder). False when it does not exist or the host has no reader (tests).
+    // Its bytes must not decide anything the server and client do not already agree on: list its hash in the rules (they are compared
+    // when a client connects) and check it. Meant for setup and quiet moments, not for every tick.
+    bool readFile(const std::string& path,std::string& out) const;
+    // Hook 28, tick only: damage like a hit from slot "source" (0: nobody): armour, death, kill credit and events included.
+    // False in setup, for a bad slot or a dead target. The extension must declare the write access.
+    bool damage(uint8_t source,uint8_t target,int32_t amount);
+    // Hook 30: sets (scale != 1) or removes (scale == 1) the gravity zone "id"; scale 0.05..4. Setup or tick; World state.
+    bool setGravityZone(uint32_t id,world::Bounds bounds,Real scale);
 private:
     friend class ActorHost;
     ActorExtensionContext(ActorHost& host,Simulation& s,const Json& r,const Json& m,bool setup):sim(s),rules(r),map(m),host_(host),setup_(setup) {}
@@ -97,8 +117,13 @@ struct ActorExtensionNav { world::Bounds bounds;Vec3 door{}; };
 struct ActorExtensionTable {
     std::map<uint32_t,world::Bounds> boxes;uint32_t next=kExtensionColliderBase;
     std::vector<ActorExtensionNav> nav;
+    std::map<uint32_t,ActorGravityZone> gravity;
 };
 bool decodeExtensionTable(const std::string& bytes,ActorExtensionTable& out);
+// Hook 30b: only what changed between two tables, so one door does not resend a whole ship. applyExtensionTableDelta changes
+// the table only when the bytes are valid for it.
+std::string encodeExtensionTableDelta(const ActorExtensionTable& from,const ActorExtensionTable& to);
+bool applyExtensionTableDelta(ActorExtensionTable& table,const std::string& bytes);
 // Makes the extension-range colliders of `collision` equal to `boxes` (host re-sync after a restore; a client applying the
 // server's table). False when a box was refused by the SpatialWorld (the others are still applied).
 bool applyExtensionBoxes(world::SpatialWorld& collision,const std::map<uint32_t,world::Bounds>& boxes);
@@ -132,6 +157,7 @@ struct BotGoal {
 struct ActorExtension {
     std::string name;                                                   // unique; registration order does not matter, name order does
     std::function<bool(const Json& rules,const Json& map)> wants;      // empty: always
+    std::vector<std::string> after;                                     // hook 27: run after these (names not active on the map are ignored; a cycle is an error)
     std::function<SystemAccess()> access;                               // World access the tick needs beyond the host defaults (reads of characters, loot, projectiles, vehicles)
     std::function<void(ActorSetupContext&)> setup;
     std::function<void(ActorTickContext&)> tick;
@@ -170,11 +196,14 @@ struct ActorExtension {
     // Hook 20: true = `botGoal` drives this slot this tick even when a player is connected to it (an autopilot); the player's own
     // input is replaced. Needs `rules.actor.bots` (Config::bots). Asked per character every tick; read-only like holdsCharacter.
     std::function<bool(const Simulation&,uint8_t slot)> drivesSlot;
+    // Hook 28: every shot, pellet, projectile step and explosion of this tick, in the order they happened, after onInventoryChange
+    // and before onCommand. For things without a collider (a lamp, a glass pane). A transient of the tick, like the item ledger.
+    std::function<void(ActorExtensionContext&,const ActorShot&)> onShot;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.
 void registerActorExtension(ActorExtension);
 struct ActorExtensionRegistrar { explicit ActorExtensionRegistrar(ActorExtension e) { registerActorExtension(std::move(e)); } };
-// The registered extensions that want this rules/map pair, sorted by name.
+// The registered extensions that want this rules/map pair, in running order: by name, each one after those it names in "after".
 std::vector<ActorExtension> actorExtensionsFor(const Json& rules,const Json& map);
 }

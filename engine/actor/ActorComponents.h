@@ -69,6 +69,8 @@ struct MotorConfig {
     uint32_t rollTicks=0,rollCooldownTicks=0,rollInvulnerableTicks=0;
 };
 
+// Hook 30: the motor where gravity is "scale" times the usual one.
+inline MotorConfig motorAt(MotorConfig c,Real scale){c.gravity=c.gravity*scale;return c;}
 // ---- character components (defaults = a freshly spawned character)
 struct CharacterId { uint8_t slot=0,team=0; uint32_t life=1; int32_t kills=0; };
 struct CharacterBody {

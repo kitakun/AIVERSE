@@ -90,7 +90,9 @@ bool ActorHost::stepProgrammedProjectile(Simulation& sim,Projectile& p,
                 }
             }
             const Real elapsed=dt*fraction;
-            p.pos+=delta*fraction;s.verticalSpeed-=s.gravity*elapsed;
+            const Vec3 stepFrom=p.pos;
+            p.pos+=delta*fraction;s.verticalSpeed-=s.gravity*gravityScale(sim,p.pos)*elapsed;
+            noteShot(p.owner,stepFrom,p.pos,p.damage);   // hook 28
             s.distanceLeft=fxMax(Real{},s.distanceLeft-length*fraction);
             s.lifetimeLeft=fxMax(Real{},s.lifetimeLeft-elapsed);s.age+=elapsed;time-=elapsed;
             if(wall){

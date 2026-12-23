@@ -8,7 +8,7 @@
 namespace aiverse::net::authority {
 namespace {
 constexpr uint32_t magic=0x46505331;
-enum class Message:uint8_t { Hello=1,Input=2,Snapshot=3,SnapshotDelta=4,ExtensionTable=5 };
+enum class Message:uint8_t { Hello=1,Input=2,Snapshot=3,SnapshotDelta=4,ExtensionTable=5,ExtensionTableDelta=6 };
 Bytes bytes(const std::string& s){return Bytes(s.begin(),s.end());}
 std::string string(const Bytes& b){return std::string(b.begin(),b.end());}
 void header(Archive& a,Message& type) {uint32_t m=magic,v=kProtocol;a(m,v,type);if(m!=magic||v!=kProtocol)a.fail();}
@@ -131,6 +131,7 @@ Server::Server(const Json& rules,const Json& map,uint64_t seed,world::AssetReade
             persistenceReader_=reader;
         }
     }
+    actor::provideProjectFiles(simulation_,reader);   // hook 27
     simulation_.setup(rules,map);
     if(map["world"].getBool("async"))module().setContentReader(std::move(reader));
 }
@@ -340,6 +341,17 @@ void Server::broadcast() {
     const auto projectiles=module().projectiles(simulation_);const auto loot=module().loot(simulation_);const auto vehicles=module().vehicles(simulation_);
     for(const auto& a:actors)index.add({a.slot,actor::actorBounds(a,module().config().motor)});
     auto radius=module().config().interestRadius;Vec3 extent{radius,radius,radius};
+    // Hook 30b: the extension table is the same for everyone. A peer that has the previous one gets the difference.
+    std::string tableDelta;
+    if(std::any_of(peers_.begin(),peers_.end(),[](const Peer& p){return p.ready;})){
+        actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),0,net);
+        if(net.table!=extTableBytes_){
+            actor::ActorExtensionTable next;
+            if(!actor::decodeExtensionTable(net.table,next))throw std::logic_error("actor extension: the box table does not decode");
+            tableDelta=actor::encodeExtensionTableDelta(extTable_,next);
+            extTable_=std::move(next);extTableBytes_=std::move(net.table);++extTableSerial_;
+        }
+    }
     for(auto& p:peers_)if(p.ready) {
         const auto& own=actors[p.slot-1];Snapshot s;s.tick=simulation_.tick();s.ack=own.lastSequence;s.localSlot=p.slot;s.winner=simulation_.result();
         auto ids=index.query({own.pos-extent,own.pos+extent});
@@ -363,12 +375,13 @@ void Server::broadcast() {
         s.round=state.round;s.match=state.match;s.lastStanding=module().lastStandingView(simulation_,p.slot);s.race=module().raceView(simulation_,p.slot);if(auto* gear=module().gear(std::as_const(simulation_),p.slot))s.gear=*gear;
         auto nearby=[&](const auto& objects,auto& out,size_t limit){for(const auto& object:objects)if(out.size()<limit&&(object.pos-own.pos).lengthSq()<=radius*radius)out.push_back(object);};
         nearby(projectiles,s.projectiles,128);nearby(loot,s.loot,128);nearby(vehicles,s.vehicles,32);
-        {actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),p.slot,net);s.extRecords=std::move(net.records);
+        {actor::ActorExtensionNet net;module().extensionNet(std::as_const(simulation_),p.slot,net,false);s.extRecords=std::move(net.records);
          // The extension collision table goes on the reliable channel, once per change: a generated level's table (tens of
          // thousands of bytes) does not fit the snapshot path (one delta record <= 64 KiB, one latest packet <= 128 KiB).
-         if(net.table!=p.sentExtTable){
-             std::string m;Archive a(&m);Message type=Message::ExtensionTable;header(a,type);m+=net.table;
-             p.conn->send(bytes(m));p.sentExtTable=std::move(net.table);
+         if(p.sentExtTable!=extTableSerial_){
+             const bool delta=p.sentExtTable&&p.sentExtTable+1==extTableSerial_&&!tableDelta.empty();
+             std::string m;Archive a(&m);Message type=delta?Message::ExtensionTableDelta:Message::ExtensionTable;header(a,type);m+=delta?tableDelta:extTableBytes_;
+             p.conn->send(bytes(m));p.sentExtTable=extTableSerial_;
          }}
         auto records=snapshotRecords(s);uint64_t full=0;for(const auto& [id,bytes]:records)full+=bytes.size()+5;
         std::string packet;Archive a(&packet);Message type=Message::SnapshotDelta;header(a,type);
@@ -383,7 +396,7 @@ void Server::broadcast() {
     }
 }
 Client::Client(const Json& rules,const Json& map,std::unique_ptr<Conn> conn,world::AssetReader reader):config_(actor::readConfig(rules)),conn_(std::move(conn)),content_(contentId(rules,map)) {
-    Simulation local({1,config_.tickRate,0},std::make_unique<game::GameCore>());local.setup(rules,map);
+    Simulation local({1,config_.tickRate,0},std::make_unique<game::GameCore>());actor::provideProjectFiles(local,reader);local.setup(rules,map);
     collision_=actor::host(local).collision();
     locomotionMap_=actor::host(local).locomotionMap();extNames_=actor::host(local).extensionNames();
     if(map["world"].getBool("async")){if(!reader)throw JsonError("world: client content reader required");streamedCollision_=std::make_unique<world::CollisionStream>(map["world"],std::move(reader),collision_);predicted_.pos=world::worldVector(map["spawns"][0],100000_fx);}
@@ -398,10 +411,9 @@ void Client::updateStreaming() {
 // Hook 3: the server's extension boxes become part of the collision this client predicts against (the client's own setup run only
 // knows the setup-time boxes), and changed extension sub-records queue for the application (takeExtensionRecords).
 void Client::applyExtensions() {
-    const std::string& table=incomingExtTable_.empty()?latest_.extTable:incomingExtTable_;
-    if(!table.empty()&&table!=extTableBytes_){
-        actor::ActorExtensionTable t;
-        if(actor::decodeExtensionTable(table,t)){actor::applyExtensionBoxes(collision_,t.boxes);extTable_=std::move(t);extTableBytes_=table;++extTableVersion_;}
+    if(incomingExtChanged_){
+        incomingExtChanged_=false;
+        actor::applyExtensionBoxes(collision_,incomingExtTable_.boxes);extTable_=incomingExtTable_;++extTableVersion_;
     }
     for(const auto& [key,bytes]:latest_.extRecords){
         auto seen=extSeen_.find(key);
@@ -418,8 +430,9 @@ void Client::predict(const actor::Input& input) {
     if(streamedCollision_&&!streamedCollision_->covers({predicted_.pos-extent,predicted_.pos+extent}))return;
     if(latest_.lastStanding.enabled&&latest_.lastStanding.divePhase!=3)return;   // skydive is server-driven: keep the authoritative pose
     if(predicted_.vehicle)return;   // a seated actor rides with its vehicle: the server drives the pose
-    if(config_.locomotion)actor::moveActorModes(predicted_,predictedLocomotion_,input,config_.motor,*config_.locomotion,collision_,Real::fromRatio(1,config_.tickRate),config_.worldLimit,locomotionMap_.get());
-    else actor::moveActor(predicted_,input,config_.motor,collision_,Real::fromRatio(1,config_.tickRate),config_.worldLimit);
+    const auto motor=actor::motorAt(config_.motor,actor::gravityScaleAt(extTable_.gravity,predicted_.pos));   // hook 30
+    if(config_.locomotion)actor::moveActorModes(predicted_,predictedLocomotion_,input,motor,*config_.locomotion,collision_,Real::fromRatio(1,config_.tickRate),config_.worldLimit,locomotionMap_.get());
+    else actor::moveActor(predicted_,input,motor,collision_,Real::fromRatio(1,config_.tickRate),config_.worldLimit);
 }
 void Client::poll(uint64_t now) {
     conn_->update(now);
@@ -432,8 +445,11 @@ void Client::poll(uint64_t now) {
         auto data=string(packet);bool ok=false;
         {Archive a(data);Message type{};header(a,type);
          if(a.ok()&&type==Message::ExtensionTable&&data.size()>9){   // reliable, whenever the server's table changed
-             actor::ActorExtensionTable t;std::string table=data.substr(9);
-             if(actor::decodeExtensionTable(table,t))incomingExtTable_=std::move(table);
+             if(actor::decodeExtensionTable(data.substr(9),incomingExtTable_))incomingExtChanged_=true;
+             continue;
+         }
+         if(a.ok()&&type==Message::ExtensionTableDelta&&data.size()>9){   // ordered after the table it changes
+             if(actor::applyExtensionTableDelta(incomingExtTable_,data.substr(9)))incomingExtChanged_=true;
              continue;
          }
          if(a.ok()&&type==Message::SnapshotDelta&&data.size()>=9&&data.size()<=131072){auto records=delta_.decode(std::string_view(data).substr(9));ok=records&&recordsSnapshot(*records,s);}
