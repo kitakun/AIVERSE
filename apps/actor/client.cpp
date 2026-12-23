@@ -2444,7 +2444,7 @@ struct App {
                 lamp.radius=light.radius;lamp.color=light.color;lamp.intensity=light.intensity;
                 if(light.coneDegrees>0)lamp.makeSpot(light.direction,light.coneDegrees);
                 lamp.shadowMode=light.shadows?render::ShadowVisibilityMode::Auto:render::ShadowVisibilityMode::Off;
-                lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;lamp.floorBeyond=light.floorBeyond;
+                lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;lamp.floorBeyond=light.floorBeyond;lamp.brightness=light.brightness;
                 if(light.room){const auto lo=visual(world::relativeTo(light.room->min,origin,32)),hi=visual(world::relativeTo(light.room->max,origin,32));lamp.room={lo.x,lo.z,hi.x,hi.z};}
                 renderer.lights.add(lamp);
             };

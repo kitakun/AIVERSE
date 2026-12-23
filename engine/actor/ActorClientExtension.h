@@ -57,6 +57,7 @@ struct ClientLight {
     float panelX=0,panelZ=0;
     std::optional<world::Bounds> room;
     float floorBeyond=0;                  // hook 42: > 0: walls and ceilings farther than this many metres (sideways) stay as they are
+    float brightness=1;                   // hook 50: 0..1, with floorBeyond only: fades the light (`intensity` only moves the toon steps)
     bool shadows=false;                   // hook 34: may be one of the lamps that cast shadows (rules.actor.visual.lampShadows)
 };
 // Hook 35: what one character wears on top of its look (hair, hats, colours). Drawing only.

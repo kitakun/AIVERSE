@@ -76,6 +76,7 @@ struct PointLight {
     float panelX = 0, panelZ = 0;
     float4 room{0, 0, 0, 0};
     float floorBeyond = 0;       // hook 42: > 0: farther than this sideways it only lights surfaces that face up
+    float brightness = 1;        // hook 50: 0..1, dims the lit steps themselves; only with floorBeyond (such a light has no panel)
 
     void makeSpot(float3 direction, float coneAngleDeg, float softness = 0.6f) {
         dir = normalize(direction);

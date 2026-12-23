@@ -645,7 +645,7 @@ void LightSystem::packToonLamps() {
         float* shape = toonShape_[(count - 1) * 2];
         const bool walls = l.room.z > l.room.x && l.room.w > l.room.y;
         shape[0] = l.panelX; shape[1] = l.panelZ; shape[2] = shape[3] = 0;
-        if (l.floorBeyond > 0) shape[2] = -l.floorBeyond;   // instead of a shadow tile
+        if (l.floorBeyond > 0) { shape[2] = -l.floorBeyond; shape[0] = std::clamp(l.brightness, 0.0f, 1.0f); }   // instead of a shadow tile and a panel
         else for (size_t tile = 0; tile < lampShadows_.size(); ++tile)
             if (length(lampShadows_[tile].pos - l.pos) < 0.01f) { shape[2] = float(tile + 1); shape[3] = lampShadows_[tile].strength; }
         shape[4] = walls ? l.room.x : -1e6f; shape[5] = walls ? l.room.y : -1e6f; shape[6] = walls ? l.room.z : 1e6f; shape[7] = walls ? l.room.w : 1e6f;
