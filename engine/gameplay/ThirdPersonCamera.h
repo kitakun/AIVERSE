@@ -30,6 +30,9 @@ struct BoomProfile {
     float headingResponse=0;
     bool returnWhileMoving=false;
     float pitch=10;   // starting pitch (degrees, positive looks down)
+    // Calm obstacle avoidance (appended; 0 = off, the original behaviour): seconds without contact before the boom eases back out, and
+    // the rate (1/s) at which the shoulder offset follows a wall beside the target instead of jumping.
+    float pushOutDelay=0,sideResponse=0;
 };
 inline bool valid(const BoomProfile& p){
     for(float v:{p.distance,p.minDistance,p.height,p.shoulder,p.probeRadius,p.minPitch,p.maxPitch,p.pullInResponse,p.pushOutResponse,p.angleResponse,p.recenterAfter,p.recenterResponse,p.fov})
@@ -43,7 +46,7 @@ inline bool valid(const BoomProfile& p){
 using SweepQuery=std::function<float(V3 origin,V3 dir,float maxDistance,float radius)>;
 struct BoomInput {V3 target{};float targetYaw=0,lookYaw=0,lookPitch=0,dt=0;bool swapShoulder=false;bool moving=true;};
 // heading / orbit: heading-follow mode only (yaw = heading + orbit)
-struct BoomState {float yaw=0,pitch=10,distance=4.5f,idle=0,shoulderSign=1,blend=1;BoomProfile from{};bool initialized=false;float heading=0,orbit=0;};
+struct BoomState {float yaw=0,pitch=10,distance=4.5f,idle=0,shoulderSign=1,blend=1;BoomProfile from{};bool initialized=false;float heading=0,orbit=0;float side=-1,clear=0;};
 struct BoomPose {V3 eye{},pivot{},lookAt{};float distance=0,fov=70;bool occluded=false;};
 
 inline float wrapDegrees(float a){return std::remainder(a,360.0f);}
@@ -94,12 +97,19 @@ inline bool updateBoom(BoomState& state,const BoomProfile& base,const ProfileSta
     // Probe from the pivot to the shoulder point, then backwards along the view direction.
     float side=p.shoulder>0?length(shoulderPoint-pivot):0;V3 sideDir=side>0?(shoulderPoint-pivot)*(1/side):V3{};
     float sideHit=side>0&&sweep?std::clamp(sweep(pivot,sideDir,side,p.probeRadius),0.0f,side):side;
+    if(p.sideResponse>0){
+        if(s.side<0)s.side=sideHit;
+        const float rate=sideHit<s.side?p.sideResponse*3:p.sideResponse;
+        s.side=std::min(s.side+(sideHit-s.side)*(1-std::exp(-rate*in.dt)),std::min(side,sideHit+p.probeRadius*0.5f));
+        sideHit=s.side;
+    }
     V3 origin=pivot+sideDir*sideHit;V3 back=fwd*-1;
     float hit=sweep?sweep(origin,back,p.distance,p.probeRadius):p.distance;
     if(!std::isfinite(hit))return false;
     float wanted=std::clamp(hit,p.minDistance,p.distance);bool occluded=hit<p.distance-1e-3f||sideHit<side-1e-3f;
     float response=wanted<s.distance?p.pullInResponse:p.pushOutResponse;
-    s.distance+= (wanted-s.distance)*(1-std::exp(-response*in.dt));
+    s.clear=wanted<=s.distance+1e-3f?0:s.clear+in.dt;
+    if(wanted<s.distance||s.clear>=p.pushOutDelay)s.distance+= (wanted-s.distance)*(1-std::exp(-response*in.dt));
     if(s.distance>std::max(hit,p.minDistance))s.distance=std::max(hit,p.minDistance);            // never stay inside geometry
     out.pivot=pivot;out.eye=origin+back*s.distance;out.lookAt=origin+fwd*10.0f;out.distance=s.distance;out.fov=p.fov;out.occluded=occluded;
     state=s;return true;

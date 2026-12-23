@@ -20,6 +20,9 @@ struct CameraShoulder {
         p.height=std::clamp(float(block["height"].toDouble(p.height)),-10.f,10.f);
         p.shoulder=std::clamp(float(block["offset"].toDouble(p.shoulder)),0.f,10.f);
         p.probeRadius=std::clamp(float(block["radius"].toDouble(p.probeRadius)),0.01f,2.f);
+        p.pushOutResponse=std::clamp(float(block["pushOutResponse"].toDouble(p.pushOutResponse)),0.1f,100.f);
+        p.pushOutDelay=std::clamp(float(block["pushOutDelay"].toDouble(p.pushOutDelay)),0.f,10.f);
+        p.sideResponse=std::clamp(float(block["sideResponse"].toDouble(p.sideResponse)),0.f,100.f);
         p.fov=std::clamp(float(block["fov"].toDouble(p.fov)),5.f,120.f);
         return result;
     }
