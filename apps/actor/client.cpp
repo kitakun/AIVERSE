@@ -26,6 +26,7 @@
 #include "engine/world/WorldScene.h"
 #include "engine/world/TerraWeaveHorizonFrameTimingBridge.h"
 #include "engine/platform/ContentReader.h"
+#include "engine/render/Prisma.h"
 #include "engine/render/Renderer3D.h"
 #include "engine/fx/SpectraFxSceneHost.h"
 #include "engine/animation/MotionWeave.h"
@@ -139,6 +140,11 @@ struct App {
         for(const auto& e:actor::actorClientExtensions())if(e.cameraIgnoresBox&&extensionActive(e.name))
             for(const auto& [id,collider]:geometry.colliders())
                 if(id>=actor::kExtensionColliderBase&&id<actor::kExtensionColliderEnd&&geometry.isBoxCollider(id)&&e.cameraIgnoresBox(id,collider.bounds))oneWay.push_back(id);
+        for(const auto& e:actor::actorClientExtensions())if(e.cameraPassesBox&&extensionActive(e.name))   // hook 37
+            for(const auto& [id,collider]:geometry.colliders())
+                if(id>=actor::kExtensionColliderBase&&id<actor::kExtensionColliderEnd&&geometry.isBoxCollider(id)&&e.cameraPassesBox(id,collider.bounds)){
+                    cameraGeometry.remove(id);std::erase(oneWay,id);
+                }
         for(uint32_t id:oneWay) {
             if(!geometry.isBoxCollider(id))continue;
             cameraFloors.add({id,geometry.colliders().at(id).bounds});
@@ -150,10 +156,10 @@ struct App {
     platform::ContentReader contentReader;
     render::GeometryScene staticGeometry;
     roads::RoadView roads;bool hasRoads=false;   // map "roadNetwork": the shared spline road view (engine/roads, docs/roads.md)
-    render::Renderer3D renderer;render::ImGuiLayer gui;render::Mesh cube;
+    render::Renderer3D renderer;render::Prisma prisma;Json postfx;render::ImGuiLayer gui;render::Mesh cube;
     // Hook 13: the project's own HUD. When the game ships ui/hud.rml it is drawn with RmlUi (+ Lua) over the scene and
     // fed by the data model "hud" below; the ImGui status window is then a debug view (AIVERSE_ACTOR_DEBUG_HUD=1).
-    struct HudSlot { int key=0; Rml::String name; bool owned=false,current=false; };
+    struct HudSlot { int key=0; Rml::String name,icon; bool owned=false,current=false; };
     struct HudModel {
         int health=0,maxHealth=100,healthPercent=0,ammo=0,reserve=0;
         bool armed=false,reloading=false,dead=false;
@@ -302,7 +308,7 @@ struct App {
         Rml::DataModelConstructor c=gameUi.context()->CreateDataModel("hud");
         if(!c){std::fprintf(stderr,"actor client: ui/hud.rml: data model failed\n");return;}
         if(auto slot=c.RegisterStruct<HudSlot>()){
-            slot.RegisterMember("key",&HudSlot::key);slot.RegisterMember("name",&HudSlot::name);
+            slot.RegisterMember("key",&HudSlot::key);slot.RegisterMember("icon",&HudSlot::icon);slot.RegisterMember("name",&HudSlot::name);
             slot.RegisterMember("owned",&HudSlot::owned);slot.RegisterMember("current",&HudSlot::current);
         }
         c.RegisterArray<std::vector<HudSlot>>();
@@ -485,7 +491,9 @@ struct App {
         }
         return weaponPose(c,position,yaw,pitch,nullptr);
     }
-    void drawWeapon(::aiverse::view::ScenePacketBatch& batch,const actor::CharacterSnapshot& c,const WeaponPose& pose,float flash) {
+    // Hook 36: rules.actor.weapons[i].look = {"model": GLB (+Z forward, origin at the grip), "scale", "icon": HUD sprite}.
+    const Json& weaponLook(size_t index) const {return rules["actor"]["weapons"][index]["look"];}
+    void drawWeapon(gfx::Device& device,::aiverse::view::ScenePacketBatch& batch,const actor::CharacterSnapshot& c,const WeaponPose& pose,float flash) {
         const auto& weapon=config.weapons[std::min(size_t(c.weaponIndex),config.weapons.size()-1)];
         const int kind=weaponKind(weapon);
         // Staged with the characters, in the same ordered View stream.
@@ -499,7 +507,17 @@ struct App {
                 *render::mat4::scale(size),color,0.f);
         };
         const render::float4 steel{0.32f,0.35f,0.4f,1},dark{0.14f,0.15f,0.17f,1};
-        if(kind==0) {
+        const Json& custom=weaponLook(c.weaponIndex);
+        if(const std::string file=custom.getStr("model");!file.empty()) {
+            if(const render::Model* model=extensionModel(device,file)) {
+                const float size=float(custom["scale"].toDouble(1.0));
+                ::aiverse::view::Object packet;
+                packet.id=uint64_t(2)<<40|c.slot;packet.generation=1;
+                packet.draw.model=model;packet.draw.world=pose.world*render::mat4::scale({size,size,size});
+                packet.draw.outline={0.004f,0.004f,0.012f,0.009f};
+                batch.add(std::move(packet));
+            }
+        } else if(kind==0) {
             part({0,0.02f,0.1f},{0.05f,0.07f,0.22f},steel);
             part({0,-0.06f,0.0f},{0.045f,0.11f,0.06f},dark);
         } else if(kind==1) {
@@ -588,24 +606,59 @@ struct App {
         }
 #endif
     }
-    // Hook 29: a model's materials with every emissive part dark, for placements with glow = false.
+    // Hook 21: the server moves this character (a bot in the player's seat).
+    bool serverDrives(uint8_t slot) const {
+        for(const auto& e:actor::actorClientExtensions())if(e.followsBody&&extensionActive(e.name)&&e.followsBody(slot))return true;
+        return false;
+    }
+    // Its keys are not ours, so prediction would stand it up and stop it between two snapshots: show it between the last two instead.
+    void followSnapshots(actor::CharacterSnapshot& actor,double dt) const {
+        const auto& latest=client->snapshot();const bool fresh=latest.tick!=lastSnapshotTick;
+        const auto& before=fresh?received:previousSnapshot;const auto& now=fresh?latest:received;
+        const double age=fresh?0:snapshotAge+dt;
+        for(const auto& self:now.characters) {
+            if(self.slot!=actor.slot||self.life!=actor.life)continue;
+            actor.pos=self.pos;actor.velocity=self.velocity;actor.crouched=self.crouched;actor.prone=self.prone;actor.grounded=self.grounded;
+            for(const auto& old:before.characters)
+                if(old.slot==self.slot&&old.life==self.life&&(self.pos-old.pos).lengthSq()<9_fx)
+                    actor.pos=old.pos+(self.pos-old.pos)*fromQ16(int64_t(std::min(1.0,age*config.snapshotRate)*65536));
+        }
+    }
+    // Hook 38: the curved black border (postfx lensDistortion "bounce") hangs on a loose spring: turning and moving set it off.
+    float shoulderHeight=0;
+    float edgeYaw=0,edgePitch=0;render::float2 edgeAt{0,0},edgeSpeed{0,0};
+    void swayScreenEdge(float dt,render::float3 velocity) {
+        dt=std::clamp(dt,1e-4f,.05f);
+        float turned=look.yaw-edgeYaw;turned-=std::round(turned);
+        const float tilted=look.pitch-edgePitch;edgeYaw=look.yaw;edgePitch=look.pitch;
+        const float angle=look.yaw*6.28318530718f,right=-(velocity.x*std::cos(angle)-velocity.z*std::sin(angle)),ahead=velocity.x*std::sin(angle)+velocity.z*std::cos(angle);
+        const render::float2 pull{std::clamp(turned/dt*1.1f+right*.05f,-1.f,1.f),std::clamp(tilted/dt*1.4f+velocity.y*.06f+ahead*.035f,-1.f,1.f)};
+        constexpr float stiff=150,loose=6.5f;   // about 2 swings a second, gone after half a second or so
+        edgeSpeed.x+=((pull.x-edgeAt.x)*stiff-edgeSpeed.x*loose)*dt;edgeSpeed.y+=((pull.y-edgeAt.y)*stiff-edgeSpeed.y*loose)*dt;
+        edgeAt.x+=edgeSpeed.x*dt;edgeAt.y+=edgeSpeed.y*dt;
+        prisma.setEdgeSway(edgeAt);
+    }
+    // Hook 29: a model's materials with every emissive part black, for placements with glow = false. Emission below zero takes away
+    // the paint and the light on exactly the parts that would glow, also where a texture says which those are.
     std::map<std::string,std::vector<render::Material>> darkMaterials;
     const std::vector<render::Material>& unlitMaterials(const std::string& path,const render::Model& model) {
         auto& out=darkMaterials[path];
-        if(out.size()!=model.materials.size()){out=model.materials;for(auto& m:out){m.emissive={0,0,0};}}
+        if(out.size()!=model.materials.size()){out=model.materials;for(auto& m:out){m.emissive=m.emissive*-16.f;}}
         return out;
     }
     // Hook 27: a look may live in its own file ({"file": "data/looks/x.json"}), read when a character first wears it.
     std::map<std::string,Json> lookFiles;
+    // Hook 35: a "model" next to "file" replaces the one in the file, so variants of a character share their animations.
     const Json& lookDefinition(const Json& entry) {
-        const std::string file=entry.getStr("file");
+        const std::string file=entry.getStr("file"),variant=entry.getStr("model");
         if(file.empty())return entry;
-        const auto known=lookFiles.find(file);
+        const auto known=lookFiles.find(file+"|"+variant);
         if(known!=lookFiles.end())return known->second;
         std::string text;Json parsed=Json::object();
         if(!platform::readContentFile(projectRoot+"/"+file,text))std::fprintf(stderr,"actor client: look file %s not found\n",file.c_str());
         else try{parsed=Json::parse(text);}catch(const std::exception& e){std::fprintf(stderr,"actor client: %s: %s\n",file.c_str(),e.what());}
-        return lookFiles.emplace(file,std::move(parsed)).first->second;
+        if(!variant.empty())parsed.set("model",Json::string(variant));
+        return lookFiles.emplace(file+"|"+variant,std::move(parsed)).first->second;
     }
     // Hook 21: character looks (rules.actor.visual.looks: name -> {model, scale, heightOffset, animationGraph, montages,
     // weaponSocket}), one per character kind. Loaded on first use, or ahead of time through rules.actor.visual.preload; a
@@ -628,6 +681,44 @@ struct App {
         for(const auto& e:actor::actorClientExtensions())if(e.characterLook&&extensionActive(e.name))
             if(auto name=e.characterLook(slot);!name.empty())return name;
         return rules["actor"]["visual"].getStr("look");
+    }
+    const actor::ClientCharacterWear* characterWear(uint8_t slot) const {   // hook 35
+        for(const auto& e:actor::actorClientExtensions())if(e.characterWear&&extensionActive(e.name))
+            if(const auto* wear=e.characterWear(slot,characterLookName(slot)))return wear;
+        return nullptr;
+    }
+    std::map<uint8_t,std::vector<render::Material>> wornMaterials;   // hook 35: alive until the frame is rendered
+    // Hook 35, after the pose is final: hides bones, recolours materials and adds the parts to `packets`.
+    void dressCharacter(gfx::Device& device,uint8_t slot,const actor::ClientCharacterWear& wear,render::ModelDraw& draw,
+                        std::vector<render::mat4>& bones,::aiverse::view::ScenePacketBatch& packets) {
+        const render::Model& model=*draw.model;
+        for(const auto& name:wear.hiddenBones) {
+            const int root=model.findNode(name);
+            if(root<0)continue;
+            const auto at=bones[size_t(root)].transformPoint({0,0,0});
+            for(size_t n=0;n<bones.size()&&n<model.nodes.size();++n) {
+                int up=int(n);
+                while(up>=0&&up!=root)up=model.nodes[size_t(up)].parent;
+                if(up==root)bones[n]=render::mat4::translate(at)*render::mat4::scale({1e-4f,1e-4f,1e-4f});
+            }
+        }
+        if(!wear.colors.empty()) {
+            auto& materials=wornMaterials[slot];materials=model.materials;
+            for(auto& m:materials)for(const auto& [name,color]:wear.colors)if(m.name==name)m.baseColor={color.x,color.y,color.z,m.baseColor.w};
+            draw.materials=&materials;
+        }
+        uint64_t index=0;
+        for(const auto& part:wear.parts) {
+            ++index;
+            const render::Model* worn=extensionModel(device,part.model);
+            const int bone=model.findNode(part.bone);
+            if(!worn||bone<0||size_t(bone)>=bones.size())continue;
+            ::aiverse::view::Object packet;
+            packet.id=uint64_t(1)<<40|uint64_t(slot)<<8|index;packet.generation=1;
+            packet.draw.model=worn;packet.draw.world=draw.world*bones[size_t(bone)];
+            packet.draw.outline=draw.outline;packet.draw.tint=part.tint;
+            packets.add(std::move(packet));
+        }
     }
     bool extensionHidesCharacter(uint8_t slot,const Vec3& feet) const {
         for(const auto& e:actor::actorClientExtensions())if(e.hidesCharacter&&extensionActive(e.name)&&e.hidesCharacter(slot,feet))return true;
@@ -923,6 +1014,15 @@ struct App {
             renderer.lights.setToonLamps(true,render::Renderer3D::mobileGlslBackend(device)?24:47);
         if(const auto& ramp=rules["actor"]["visual"]["toonRamp"];ramp.isObject())   // hook 29
             renderer.lights.setToonRamp(float(ramp["steps"].toDouble(4)),float(ramp["softness"].toDouble(0.05)),float(ramp["facing"].toDouble(1)),float(ramp["low"].toDouble(0.35)));
+        // Hook 34: the lamps' own shadows, and the project's screen effects (game.json "postfx", docs/prisma.md); the UI stays outside.
+        if(const auto& shadows=rules["actor"]["visual"]["lampShadows"];shadows.isObject()) {
+            const bool weak=render::Renderer3D::mobileGlslBackend(device);
+            renderer.setShadowMapSize(int(shadows.getInt(weak?"weakSize":"size",weak?1024:2048)));renderer.setShadowQuality(render::ShadowQuality::High);
+            renderer.lights.setToonLampShadows(int(shadows.getInt(weak?"weakLamps":"lamps",weak?2:4)),float(shadows["range"].toDouble(14)),float(shadows["light"].toDouble(0.15)));
+        }
+        prisma.setGpuDeviceLease(gpuLifetime->lease());prisma.init(device);
+        {std::vector<std::string> issues;prisma.configure(postfx,map["postfx"],&issues);for(const auto& issue:issues)std::fprintf(stderr,"actor client: postfx: %s\n",issue.c_str());}
+        prisma.setQuality(render::Prisma::defaultQualityFor(device,platform::isTouchDevice()));
         if(!fxScene.init(device,
              [this](const std::string& p,std::string& out) {
                  return platform::readContentFile(projectRoot+"/"+p,out);
@@ -1652,7 +1752,7 @@ struct App {
         }
         if(uiCommand){input.action=actor::Action::Extension;input.argument=*uiCommand;uiCommand.reset();}   // hook 22
         // Hook 21: the server drives this character: look where it looks.
-        for(const auto& e:actor::actorClientExtensions())if(e.followsBody&&extensionActive(e.name)&&e.followsBody(client->predicted().slot))
+        if(serverDrives(client->predicted().slot))
             for(const auto& self:client->snapshot().characters)if(self.slot==client->predicted().slot&&self.health>0) {
                 const float blend=1.f-std::exp(-float(std::min(dt,0.25))*6.f);
                 float turn=float(self.yaw.toDouble())-look.yaw;turn-=std::round(turn);
@@ -1742,6 +1842,7 @@ struct App {
         horizonFrameTiming.begin(device,streamedScene.get());
         gui.newFrame(dt);
         auto actor=client->predicted();viewTime+=dt;
+        if(serverDrives(actor.slot))followSnapshots(actor,dt);
         // Actor extensions: the server's collision changes reach the drawn / line-of-sight geometry too, and the extensions' records are delivered.
         if(client->extensionTableVersion()!=extensionTableSeen){extensionTableSeen=client->extensionTableVersion();actor::applyExtensionBoxes(geometry,client->extensionTable().boxes);refreshCameraGeometry();std::fprintf(stderr,"[actor client] extension collision table #%u at tick %u: %zu boxes, %zu nav regions\n",extensionTableSeen,client->snapshot().tick,client->extensionTable().boxes.size(),client->extensionTable().nav.size());}
         for(const auto& record:client->takeExtensionRecords())
@@ -1817,7 +1918,9 @@ struct App {
                 return reach;
             };
             const auto standingHeight=shoulder.profile.height;
-            shoulder.profile.height=std::min(standingHeight,float((eye.y-actor.pos.y).toDouble()));
+            const float stance=std::min(standingHeight,float((eye.y-actor.pos.y).toDouble()));
+            shoulderHeight=shoulderHeight<=0?stance:shoulderHeight+(stance-shoulderHeight)*(1.f-std::exp(-float(std::clamp(dt,0.,.25))*12.f));   // crouching glides
+            shoulder.profile.height=std::min(standingHeight,shoulderHeight);
             showLocalBody=shoulder.evaluate(visual(world::relativeTo(actor.pos,origin,32)),
                                             look.yaw,look.pitch,float(dt),probe,cam);
             shoulder.profile.height=standingHeight;
@@ -1915,6 +2018,10 @@ struct App {
         if(streamedScene)streamedScene->update(device,{&actor.pos,1});
         // Prepare GPU particle evolution outside render passes.
         if(fxOriginReady) fxScene.prepareGpu(float(std::clamp(dt,0.0,0.1)),cam);
+        if(renderer.lights.toonLampShadows()) {   // casters around the player stay in the frame, also those behind the camera
+            const auto here=visual(world::relativeTo(actor.pos,origin,32));
+            renderer.setShadowBounds(here+render::float3{-14,-4,-14},here+render::float3{14,8,14});
+        }
         genericSceneView.beginScene(renderer,cam,
             device.framebufferWidth(),device.framebufferHeight());
         if(fxOriginReady)
@@ -2036,6 +2143,7 @@ struct App {
                                 auto& springs=characterSprings[remote.slot];springs.resize(body->springs.size());
                                 for(size_t s=0;s<springs.size();++s)motionweave::updateSpringBones(body->springs[s],springs[s],draw.world,posed->matrices,float(dt));
                             }
+                            if(body)if(const auto* wear=characterWear(remote.slot))dressCharacter(device,remote.slot,*wear,draw,posed->matrices,remotePackets);
                             draw.nodeWorld=&posed->matrices;
                             draw.pose=&posed->local;
                             submitCharacter(draw);
@@ -2055,7 +2163,7 @@ struct App {
                 seen={remote.life,remote.shots};
                 flashLeft=std::max(0.f,flashLeft-float(dt));
                 if(remote.owned&(1u<<remote.weaponIndex))   // fists only: nothing in the hand
-                    drawWeapon(remotePackets,remote,weaponPoseFor(remote,position,yaw,pitch),flashLeft);
+                    drawWeapon(device,remotePackets,remote,weaponPoseFor(remote,position,yaw,pitch),flashLeft);
             }
             if(!animated) {
                 auto transform=render::mat4::translate(position)*render::mat4::scale({0.6f,float(actor::stanceHeight(remote,config.motor).toDouble()),0.6f});
@@ -2148,7 +2256,9 @@ struct App {
         }
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
         for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
-            actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;dc.lighting=&renderer.lighting;
+            actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;
+            {const auto e=cam.eye();const auto fixed=[](float v){return fromQ16(int64_t(std::llround(double(v)*65536)));};
+             dc.eye=Vec3{}-world::relativeTo(Vec3{},origin,32)+Vec3{fixed(e.x),fixed(e.y),fixed(e.z)};}dc.lighting=&renderer.lighting;
             uint64_t extensionModelId=0x45580000ull;
             dc.characterAt=[&](uint8_t slot,Vec3& feet,float& yaw){
                 for(const auto& c:client->snapshot().characters)if(c.slot==slot&&c.health>0) {
@@ -2190,6 +2300,7 @@ struct App {
                 lamp.pos=visual(world::relativeTo(light.position,origin,32));
                 lamp.radius=light.radius;lamp.color=light.color;lamp.intensity=light.intensity;
                 if(light.coneDegrees>0)lamp.makeSpot(light.direction,light.coneDegrees);
+                lamp.shadowMode=light.shadows?render::ShadowVisibilityMode::Auto:render::ShadowVisibilityMode::Off;
                 lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;
                 if(light.room){const auto lo=visual(world::relativeTo(light.room->min,origin,32)),hi=visual(world::relativeTo(light.room->max,origin,32));lamp.room={lo.x,lo.z,hi.x,hi.z};}
                 renderer.lights.add(lamp);
@@ -2203,8 +2314,11 @@ struct App {
         actor::view::drawZoneWall(renderer,cube,client->snapshot().lastStanding,actor.pos,origin,visual);
         for(const auto& c:client->snapshot().lastStanding.crates)box(c,{1.2f,1.2f,1.2f},{0.95f,0.6f,0.1f,1});
         genericSceneView.submitPackets(renderer,worldPackets);
-        gfx::PassDesc pass;pass.clearColor[0]=0.2f;pass.clearColor[1]=0.28f;pass.clearColor[2]=0.36f;renderer.render(pass);
+        gfx::PassDesc pass;pass.clearColor[0]=0.2f;pass.clearColor[1]=0.28f;pass.clearColor[2]=0.36f;
+        swayScreenEdge(float(dt),visual(actor.velocity));
+        prisma.collectGpuRetirements();renderer.render(pass,&prisma);
         if(fxOriginReady) fxScene.render(renderer.lighting,renderer.viewProj(),cam,&renderer);
+        renderer.resolvePrisma();
         const bool armed=(actor.owned&(1u<<actor.weaponIndex))!=0;   // false: fists (rules.actor.startWeapons, hook 10)
         std::vector<std::string> extensionLines;
         Json extensionValues=Json::object();   // hook 13b: state.ext of the HUD's on_hud_update
@@ -2224,7 +2338,7 @@ struct App {
 #endif
             hud.slots.resize(std::min<size_t>(config.weapons.size(),8));
             for(size_t i=0;i<hud.slots.size();++i)
-                hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),(actor.owned&(1u<<i))!=0,armed&&i==actor.weaponIndex};
+                hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),weaponLook(i).getStr("icon"),(actor.owned&(1u<<i))!=0,armed&&i==actor.weaponIndex};
             hud.lines.assign(extensionLines.begin(),extensionLines.end());
             hudHandle.DirtyAllVariables();
             // Lua UI logic (sprite animations, eases): the HUD may define on_hud_update(dt, state); state mirrors the data
@@ -2233,7 +2347,7 @@ struct App {
                 lua_getglobal(gameUiLua,"on_hud_update");
                 if(lua_isfunction(gameUiLua,-1)){
                     Json state=Json::object(),slots=Json::array();
-                    for(const auto& s:hud.slots){Json slot=Json::object();slot.set("key",Json::number(int64_t(s.key)));slot.set("name",Json::string(s.name));slot.set("owned",Json::fromBool(s.owned));slots.push(std::move(slot));}
+                    for(const auto& s:hud.slots){Json slot=Json::object();slot.set("key",Json::number(int64_t(s.key)));slot.set("name",Json::string(s.name));slot.set("icon",Json::string(s.icon));slot.set("owned",Json::fromBool(s.owned));slots.push(std::move(slot));}
                     state.set("health",Json::number(int64_t(hud.health)));state.set("maxHealth",Json::number(int64_t(hud.maxHealth)));
                     state.set("armed",Json::fromBool(hud.armed));state.set("dead",Json::fromBool(hud.dead));
                     state.set("current",Json::number(int64_t(hud.armed?int(actor.weaponIndex):-1)));
@@ -2368,7 +2482,7 @@ struct App {
         staticGeometry.shutdown(device);
         if(hasRoads)roads.shutdown(device);
         platform::setPointerLock(false);
-        audio.shutdown();gameUi.shutdown();if(gameUiLua){lua_close(gameUiLua);gameUiLua=nullptr;}projectHud=false;gui.shutdown();renderer.shutdown();
+        audio.shutdown();gameUi.shutdown();if(gameUiLua){lua_close(gameUiLua);gameUiLua=nullptr;}projectHud=false;gui.shutdown();prisma.shutdown();renderer.shutdown();
         device.destroyBuffer(cube.vb);
         device.destroyBuffer(cube.ib);
         // gfx::Device is still alive: all known FPS device allocations have
@@ -2383,7 +2497,7 @@ void configureProject(App& app,const std::string& project,const actor::Project& 
     app.rules=data.rules;
     app.map=data.map;
     app.config=actor::readConfig(app.rules);
-    app.hapticsBlock=data.manifest["haptics"];
+    app.hapticsBlock=data.manifest["haptics"];app.postfx=data.manifest["postfx"];
 }
 void openLocalAuthority(App& app) {
     app.server=std::make_unique<net::authority::Server>(app.rules,app.map,app.seed,app.contentReader);

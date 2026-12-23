@@ -43,7 +43,7 @@ struct ClientModelPlacement {
     render::float3 scale{1,1,1};
     render::float4 tint{1,1,1,1};      // hook 25: multiplies the model's colours (linear; above 1 brightens dark paint), a = opacity
     render::float4 outline{0,0,0,0};   // hook 15: ink outline, rgb (linear) + width in world units; w = 0: none
-    bool glow=true;                    // hook 29: false = the model's emissive parts are dark (a lamp without power)
+    bool glow=true;                    // hook 29: false = the model's emissive parts are black, whatever light falls on them (a dead lamp)
 };
 // A light for this frame (hook 11). A spot has coneDegrees > 0 and shines along `direction`.
 struct ClientLight {
@@ -56,11 +56,23 @@ struct ClientLight {
     // (world; only x and z count). Without a room the light passes walls.
     float panelX=0,panelZ=0;
     std::optional<world::Bounds> room;
+    bool shadows=false;                   // hook 34: may be one of the lamps that cast shadows (rules.actor.visual.lampShadows)
+};
+// Hook 35: what one character wears on top of its look (hair, hats, colours). Drawing only.
+struct ClientCharacterWear {
+    struct Part {
+        std::string model,bone;            // a static model in the space of that bone of the look
+        render::float4 tint{1,1,1,1};      // linear, multiplies the model's colours
+    };
+    std::vector<Part> parts;
+    std::vector<std::pair<std::string,render::float3>> colors;   // material of the look's model -> its base colour (linear)
+    std::vector<std::string> hiddenBones;  // these bones shrink to nothing, with everything below them: a part replaces what they carry
 };
 struct ClientDrawContext {
     float dt=0;uint32_t tick=0;uint8_t slot=0;
     world::Cell origin{};                 // render origin cell: local = world::relativeTo(p,origin,32)
     Vec3 observer{};                      // the local player's predicted position
+    Vec3 eye{};                           // hook 37: the camera of this frame (world)
     // A box with extents `size` (metres) standing on `base` (world: centre of its bottom face), flat colour, like the engine's own markers.
     std::function<void(Vec3 base,render::float3 size,render::float4 color)> box;
     // Hook 11: static models and lights, re-submitted every frame (nothing is retained between frames except the loaded model).
@@ -142,6 +154,9 @@ struct ActorClientExtension {
     // sides do not push the boom in, its top face still stops it. Characters collide with it as usual. Asked again whenever
     // the extension collision table changes.
     std::function<bool(uint32_t id,const world::Bounds& bounds)> cameraIgnoresBox;
+    // Hook 37: true = the shoulder camera takes no notice of this extension box at all (furniture). The extension should not draw
+    // what the camera ends up inside of: see ClientDrawContext::eye.
+    std::function<bool(uint32_t id,const world::Bounds& bounds)> cameraPassesBox;
     // Hook 31: true while the local character at `pos` should be seen in first person although the project uses the shoulder
     // camera, such as in a crawl space too low for it. Asked every frame.
     std::function<bool(const Vec3& pos)> firstPerson;
@@ -160,6 +175,9 @@ struct ActorClientExtension {
     std::function<void(uint8_t slot,const std::function<void(const char* name,float value)>& set)> characterInputs;
     // Hook 21: true = the character is not drawn now (it is aboard something, or a cutscene does without it). Drawing only.
     std::function<bool(uint8_t slot,const Vec3& feet)> hidesCharacter;
+    // Hook 35: what the character in `slot` wears when it has the look named `look`; null = nothing. Asked per frame and
+    // character; the pointer must stay valid until the next call.
+    std::function<const ClientCharacterWear*(uint8_t slot,const std::string& look)> characterWear;
     // Hook 21: true = the server drives this slot (ActorExtension::drivesSlot): the local view turns with the character.
     std::function<bool(uint8_t slot)> followsBody;
     // Hook 22: true = the HUD needs the mouse now (a button in ui/hud.rml, which calls the Lua function actor_command(id[,arg])
