@@ -124,7 +124,7 @@ struct App {
     world::SpatialWorld cameraGeometry,cameraFloors;
     uint32_t extensionCameraBoxesVersion() const {
         uint32_t v=0;
-        for(const auto& e:actor::actorClientExtensions())if(e.cameraBoxes&&extensionActive(e.name))v+=e.cameraBoxes(nullptr);
+        for(const auto& e:actor::actorClientExtensions())if(extensionActive(e.name)){if(e.cameraBoxes)v+=e.cameraBoxes(nullptr);if(e.cameraSolids)v+=e.cameraSolids(nullptr);}
         return v;
     }
     void refreshCameraGeometry() {
@@ -150,6 +150,10 @@ struct App {
             if(!geometry.isBoxCollider(id))continue;
             cameraFloors.add({id,geometry.colliders().at(id).bounds});
             cameraGeometry.remove(id);
+        }
+        for(const auto& e:actor::actorClientExtensions())if(e.cameraSolids&&extensionActive(e.name)) {   // hook 49
+            extensionBoxes.clear();e.cameraSolids(&extensionBoxes);
+            for(const auto& b:extensionBoxes)cameraGeometry.add({cameraOnlyId++,b});
         }
     }
     world::SpatialWorld geometry;world::ChunkScene chunks;std::unique_ptr<world::WorldScene> streamedScene;std::string projectRoot;

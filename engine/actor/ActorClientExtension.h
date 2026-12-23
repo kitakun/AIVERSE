@@ -170,6 +170,8 @@ struct ActorClientExtension {
     // faces, characters never touch them. Called every frame with null: return a version that changes whenever the set
     // changes; the client then calls again with a vector to fill (the extension's whole set, replacing the last one).
     std::function<uint32_t(std::vector<world::Bounds>* out)> cameraBoxes;
+    // Hook 49: the same for solid camera-only boxes: all their faces hold the shoulder camera back (a big thing drawn without collision).
+    std::function<uint32_t(std::vector<world::Bounds>* out)> cameraSolids;
     // LAN mode (hook 8). lanLabel is asked about once a second while this client hosts; the string is advertised on the LAN
     // (empty = stop advertising, nobody can find this host). lanAccepts decides whether a host's label is worth joining.
     // Leave both empty for the engine defaults: the label "open", and a label is accepted when it is exactly "open".
