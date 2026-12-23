@@ -41,6 +41,18 @@ int main(){
     check(player.active() && player.events().size()==3,"repeated section");
     player.update(100.f);
     check(!player.active() && !player.error().empty(),"transition budget");
+    // A fall that ends lying: the last frame stays, at full weight, for good.
+    MontageDefinition fall=spec;
+    fall.blendIn=.2f;fall.blendOut=.2f;
+    fall.sections={{"fall",0,0,.5f,1,{}},{"lie",0,.5f,1.f,-1,{},true}};
+    auto lying=MontageDefinition::compile(std::move(fall));
+    check(player.play(lying),"hold start");
+    player.update(.51f);
+    bindPose(model,pose);
+    check(player.apply(model,pose) && std::abs(pose[0].t.x-1.02f)<.001f,"no second blend in");
+    for(int i=0;i<200;++i)player.update(.05f);
+    bindPose(model,pose);
+    check(player.active() && player.apply(model,pose) && std::abs(pose[0].t.x-2.f)<.001f,"last frame held");
     // Exercise the same generic montage through the presentation ECS.
     auto graph=AnimationGraph::compile(model,Json::parse(R"({
         "nodes":[{"id":"bind","kind":"bind"}],"output":"bind"})"));

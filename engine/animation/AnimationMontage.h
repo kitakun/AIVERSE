@@ -17,6 +17,7 @@ struct MontageSection {
     float begin=0, end=0; // source-clip seconds
     int next=-1; // -1: stop; >=0: section index (may loop)
     std::vector<AnimationNotifyKey> notifies; // source-clip seconds
+    bool hold=false; // stays on its last frame until stopped or replaced; `next` is not used
 };
 struct MontageDefinition {
     const render::Model* model=nullptr; // host guarantees lifetime
@@ -59,6 +60,7 @@ struct MontagePlayback {
     bool enter_=false,active_=false;
     std::vector<AnimationNotifyEvent> events_;
     std::string error_;
+    float played_=0; // seconds since play(), across sections: blending in happens once, not per section
 };
 
 class MontagePlayer {
@@ -87,6 +89,7 @@ public:
         data.section_=section;
         data.time_=data.definition_->sections[size_t(section)].begin;
         data.speed_=speed;
+        data.played_=0;
         data.enter_=true;
         data.active_=true;
         data.events_.clear();
@@ -122,8 +125,10 @@ public:
             for (const auto& ev:*crossings) data.events_.push_back(ev);
             data.enter_=false;
             data.time_+=step;
+            data.played_+=step;
             remaining-=step;
             if (data.time_+1.e-6f<sec.end) break;
+            if (sec.hold) {data.time_=sec.end; break;}
             if (sec.next<0) {data.active_=false; break;}
             data.section_=sec.next;
             data.time_=data.definition_->sections[size_t(data.section_)].begin;
@@ -139,8 +144,8 @@ public:
         const auto& sec=data.definition_->sections[size_t(data.section_)];
         float weight=1.f;
         if (data.definition_->blendIn>0)
-            weight=std::min(weight,(data.time_-sec.begin)/data.definition_->blendIn);
-        if (sec.next<0 && data.definition_->blendOut>0)
+            weight=std::min(weight,data.played_/data.definition_->blendIn);
+        if (sec.next<0 && !sec.hold && data.definition_->blendOut>0)
             weight=std::min(weight,(sec.end-data.time_)/data.definition_->blendOut);
         weight=std::clamp(weight,0.f,1.f);
         if (weight<=0) return false;

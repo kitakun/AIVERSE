@@ -48,6 +48,7 @@ inline std::shared_ptr<const MontageDefinition> compileMontageAsset(
         if(next< -1 || next>INT32_MAX)
             throw std::invalid_argument("invalid montage next section");
         section.next=int(next);
+        section.hold=item.getBool("hold",false);
         if(!item["notifies"].isNull() && !item["notifies"].isArray())
             throw std::invalid_argument("montage notifies must be an array");
         for(const auto& n:item["notifies"].items()){
