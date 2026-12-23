@@ -537,6 +537,7 @@ void VulkanDevice::destroyDeviceObjects() {
     });
     textures_.each(killTex);
     killTex(dummy_); killTex(dummyDepth_); killTex(back_); killTex(backDepth_);
+    pipelines_.each([&](VPipeline& p) { for (auto& v : p.variants) (void)takeFinishedPipeline(p, v, true); });
     shaders_.each([&](VShader& s) { for (VkShaderModule m : {s.vert, s.frag, s.hdrVert, s.hdrFrag}) if (m) vkDestroyShaderModule(device_, m, nullptr); });
     pipelines_.each([&](VPipeline& p) { for (auto& v : p.variants) vkDestroyPipeline(device_, v.pipeline, nullptr); });
     computes_.each([&](VCompute& c) {

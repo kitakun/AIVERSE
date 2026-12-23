@@ -187,6 +187,8 @@ struct VShader {
     std::vector<std::pair<uint64_t, std::pair<VkShaderModule, VkShaderModule>>> scaled;
 };
 
+struct PipelineBuild;   // VkDraw.cpp: a pipeline a worker thread is compiling
+
 struct VPipeline {
     PipelineDesc desc;
     struct Variant {
@@ -196,6 +198,7 @@ struct VPipeline {
         std::array<VkFormat, kMaxRenderTargetColors> formats{};
         int samples = 1;
         uint32_t resolveMask = 0;
+        std::shared_ptr<PipelineBuild> pending;  // set: not compiled yet, `pipeline` is null
     };
     std::vector<Variant> variants;               // per render pass format (and HDR shader)
 };
@@ -513,6 +516,7 @@ private:
                            const std::array<VkFormat, kMaxRenderTargetColors>& formats,
                            VkFormat depth, bool hdr, int colorCount = 1,
                            int samples = 1, uint32_t resolveMask = 0);
+    bool takeFinishedPipeline(VPipeline& p, VPipeline::Variant& v, bool wait);   // true once it is no longer pending
     VkShaderModule createModule(const std::vector<uint32_t>& code);
     bool prepareDraw();
 

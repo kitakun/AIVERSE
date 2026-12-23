@@ -691,6 +691,9 @@ struct PipelineDesc {
     // Requires depthTest/depthWrite/depthOnly, excludes depthEqualOnly, and
     // is only available on backends admitting persistent depth atlases.
     bool depthAlwaysWrite=false;
+    // The driver compiles this pipeline on a worker thread and its draws are skipped until it is ready, instead of a stall in
+    // the frame (Vulkan; other backends ignore it). PipelineBuildStats::pending counts them, for a loading indicator.
+    bool buildInBackground=false;
 };
 
 // Default: render to the screen. With targets: render into textures (both must match in size).
@@ -1089,6 +1092,7 @@ public:
     struct PipelineBuildStats {
         uint64_t shaders = 0, pipelines = 0;      // created on the device thread
         uint64_t asyncShaders = 0, warmedVariants = 0;
+        uint64_t pending = 0;                     // being compiled in the background now (PipelineDesc::buildInBackground)
         double shaderMs = 0, pipelineMs = 0;
         uint64_t cacheBytesLoaded = 0;            // persistent driver pipeline cache read at start
     };

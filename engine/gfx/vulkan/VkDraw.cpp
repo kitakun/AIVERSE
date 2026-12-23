@@ -5,6 +5,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <memory>
+#include <semaphore>
+#include <system_error>
+#include <thread>
 
 namespace aiverse::gfx::vk {
 
@@ -95,6 +100,7 @@ Device::ShaderJob VulkanDevice::createShaderAsync(const ShaderDesc& d) {
 void VulkanDevice::destroyShader(ShaderHandle h) {
     VShader* s = shaders_.get(h.id);
     if (!s) return;
+    pipelines_.each([&](VPipeline& p) { if (p.desc.shader.id == h.id) for (auto& v : p.variants) (void)takeFinishedPipeline(p, v, true); });
     std::vector<VkShaderModule> ms = {s->vert, s->frag, s->hdrVert, s->hdrFrag};
     for (const auto& v : s->scaled) { ms.push_back(v.second.first); ms.push_back(v.second.second); }
     deferDestroy([this, ms] { for (VkShaderModule m : ms) if (m) vkDestroyShaderModule(device_, m, nullptr); });
@@ -129,6 +135,7 @@ PipelineHandle VulkanDevice::createPipeline(const PipelineDesc& d) {
 void VulkanDevice::destroyPipeline(PipelineHandle h) {
     VPipeline* p = pipelines_.get(h.id);
     if (!p) return;
+    for (auto& v : p->variants) (void)takeFinishedPipeline(*p, v, true);
     std::vector<VPipeline::Variant> vs = std::move(p->variants);
     deferDestroy([this, vs] { for (const auto& v : vs) vkDestroyPipeline(device_, v.pipeline, nullptr); });
     pipelines_.remove(h.id);
@@ -668,16 +675,62 @@ void blendState(BlendMode m, VkPipelineColorBlendAttachmentState& a) {
 }
 } // namespace
 
+// Everything vkCreateGraphicsPipelines reads, kept in one place so that a worker thread can still read it after pipelineFor returned.
+struct PipelineBuild {
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    VkVertexInputBindingDescription bind{};
+    VkVertexInputAttributeDescription attrs[8]{};
+    VkPipelineVertexInputStateCreateInfo vi{};
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    VkPipelineViewportStateCreateInfo vp{};
+    VkPipelineRasterizationStateCreateInfo rs{};
+    VkPipelineMultisampleStateCreateInfo ms{};
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    VkPipelineColorBlendAttachmentState ba[kMaxRenderTargetColors]{};
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    VkDynamicState dyn[2]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{};
+    VkGraphicsPipelineCreateInfo ci{};
+    // The UByte4 variant of the shader, when no pipeline needed it before: compiled by the worker as well.
+    std::string vs, fs;
+    bool linear = false, compiles = false;
+    uint64_t scaledKey = 0;
+    std::pair<VkShaderModule, VkShaderModule> modules{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::future<VkPipeline> result;
+};
+
+bool VulkanDevice::takeFinishedPipeline(VPipeline& p, VPipeline::Variant& v, bool wait) {
+    if (!v.pending) return true;
+    if (!wait && v.pending->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    v.pipeline = v.pending->result.get();
+    const auto modules = v.pending->modules;
+    if (modules.first || modules.second) {
+        VShader* s = shaders_.get(p.desc.shader.id);
+        const uint64_t key = v.pending->scaledKey;
+        if (s && std::none_of(s->scaled.begin(), s->scaled.end(), [&](const auto& e) { return e.first == key; })) s->scaled.push_back({key, modules});
+        else for (VkShaderModule m : {modules.first, modules.second}) if (m) vkDestroyShaderModule(device_, m, nullptr);
+    }
+    if (!v.pipeline) {
+        error_ = "vkCreateGraphicsPipelines failed";
+        std::fprintf(stderr, "[gfx] Vulkan pipeline %s failed\n", p.desc.label ? p.desc.label : "");
+    }
+    v.pending.reset();
+    --buildStats_.pending;
+    return true;
+}
+
 VkPipeline VulkanDevice::pipelineFor(
         VPipeline& p, const std::array<VkFormat, kMaxRenderTargetColors>& formats,
         VkFormat depth, bool hdr, int colorCount, int samples, uint32_t resolveMask) {
     const VkFormat color = formats[0];
     const uint64_t key = uint64_t(uint32_t(color)) |
         (uint64_t(uint32_t(depth) & 0x3FFFFFFFu) << 32) | (uint64_t(hdr) << 62);
-    for (const auto& v : p.variants)
+    for (auto& v : p.variants)
         if (v.key == key && v.colorCount == colorCount && v.formats == formats &&
-            v.samples == samples && v.resolveMask == resolveMask)
-            return v.pipeline;
+            v.samples == samples && v.resolveMask == resolveMask) {
+            (void)takeFinishedPipeline(p, v, false);
+            return v.pipeline;   // null while a worker compiles it
+        }
     const PipelineDesc& d = p.desc;
     VShader* s = shaders_.get(d.shader.id);
     if (!s) return VK_NULL_HANDLE;
@@ -687,6 +740,7 @@ VkPipeline VulkanDevice::pipelineFor(
     struct Count { PipelineBuildStats& s; std::chrono::steady_clock::time_point t0;
                    ~Count() { ++s.pipelines; s.pipelineMs += msSince(t0); } } count{buildStats_, std::chrono::steady_clock::now()};
     VkShaderModule vert = s->vert, frag = s->frag;
+    const auto build = std::make_shared<PipelineBuild>();
     if (hdr) {   // RGBA16F pass, LDR pipeline: the same GLSL with AIVERSE_HDR=1 (as the GL backend)
         if (!s->hdrVert && !s->hdrFailed) {
             SpirvProgram prog;
@@ -705,7 +759,13 @@ VkPipeline VulkanDevice::pipelineFor(
         if (mask) {
             const uint64_t vkey = (uint64_t(mask) << 1) | (hdr ? 1u : 0u);
             auto it = std::find_if(s->scaled.begin(), s->scaled.end(), [&](const auto& e) { return e.first == vkey; });
-            if (it == s->scaled.end()) {
+            if (it == s->scaled.end() && d.buildInBackground) {
+                build->vs = scaleUByte4Inputs(s->vs, mask);
+                build->fs = s->fs;
+                build->linear = hdr || s->linear;
+                build->scaledKey = vkey;
+                build->compiles = true;
+            } else if (it == s->scaled.end()) {
                 SpirvProgram prog;
                 std::pair<VkShaderModule, VkShaderModule> modules{VK_NULL_HANDLE, VK_NULL_HANDLE};
                 if (compileProgram(scaleUByte4Inputs(s->vs, mask), s->fs, hdr ? true : s->linear, prog)) {
@@ -715,29 +775,31 @@ VkPipeline VulkanDevice::pipelineFor(
                 s->scaled.push_back({vkey, modules});
                 it = s->scaled.end() - 1;
             }
-            if (!it->second.first || !it->second.second) return VK_NULL_HANDLE;
-            vert = it->second.first; frag = it->second.second;
+            if (!build->compiles) {
+                if (!it->second.first || !it->second.second) return VK_NULL_HANDLE;
+                vert = it->second.first; frag = it->second.second;
+            }
         }
     }
-    VkPipelineShaderStageCreateInfo stages[2]{};
+    auto& stages = build->stages;
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = vert; stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = frag; stages[1].pName = "main";
 
-    VkVertexInputBindingDescription bind{0, d.stride, d.vertexPerInstance?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attrs[8];
+    auto& bind = build->bind = {0, d.stride, d.vertexPerInstance?VK_VERTEX_INPUT_RATE_INSTANCE:VK_VERTEX_INPUT_RATE_VERTEX};
+    auto& attrs = build->attrs;
     const int ac = std::min(d.attrCount, 8);
     for (int i = 0; i < ac; ++i) attrs[i] = {d.attrs[i].location, 0, attrFormat(d.attrs[i].format, uscaled_), d.attrs[i].offset};
-    auto vi = vkStruct<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    auto& vi = build->vi = vkStruct<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     vi.vertexBindingDescriptionCount = ac > 0 ? 1 : 0;
     vi.pVertexBindingDescriptions = &bind;
     vi.vertexAttributeDescriptionCount = uint32_t(ac);
     vi.pVertexAttributeDescriptions = attrs;
-    auto ia = vkStruct<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+    auto& ia = build->ia = vkStruct<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
     ia.topology = d.primitive == Primitive::Lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    auto vp = vkStruct<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+    auto& vp = build->vp = vkStruct<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
     vp.viewportCount = vp.scissorCount = 1;
-    auto rs = vkStruct<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+    auto& rs = build->rs = vkStruct<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
     rs.polygonMode = VK_POLYGON_MODE_FILL;
     rs.cullMode = d.cull == CullMode::None ? VK_CULL_MODE_NONE : d.cull == CullMode::Back ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
     // Viewports are not flipped (GL orientation), so GL's counter-clockwise front faces read clockwise here.
@@ -746,28 +808,27 @@ VkPipeline VulkanDevice::pipelineFor(
     rs.depthBiasConstantFactor = d.depthBiasConstant;
     rs.depthBiasSlopeFactor = d.depthBiasSlope;
     rs.lineWidth = 1.0f;
-    auto ms = vkStruct<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+    auto& ms = build->ms = vkStruct<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     ms.rasterizationSamples = VkSampleCountFlagBits(samples);
-    auto ds = vkStruct<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    auto& ds = build->ds = vkStruct<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
     ds.depthTestEnable = d.depthTest && depth != VK_FORMAT_UNDEFINED;
     ds.depthWriteEnable = d.depthWrite && depth != VK_FORMAT_UNDEFINED;
     ds.depthCompareOp = d.depthAlwaysWrite ? VK_COMPARE_OP_ALWAYS :
         (d.depthEqualOnly ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL);
-    VkPipelineColorBlendAttachmentState ba[kMaxRenderTargetColors]{};
+    auto& ba = build->ba;
     for (int i = 0; i < colorCount; ++i) {
         blendState(d.blend, ba[i]);
         ba[i].colorWriteMask = d.colorWrite ?
             VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT : 0;
     }
-    auto cbs = vkStruct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+    auto& cbs = build->cbs = vkStruct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     cbs.attachmentCount = uint32_t(colorCount);
     cbs.pAttachments = ba;
-    const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    auto dy = vkStruct<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+    auto& dy = build->dy = vkStruct<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
     dy.dynamicStateCount = 2;
-    dy.pDynamicStates = dyn;
-    auto ci = vkStruct<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    dy.pDynamicStates = build->dyn;
+    auto& ci = build->ci = vkStruct<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     ci.stageCount = 2;
     ci.pStages = stages;
     ci.pVertexInputState = &vi;
@@ -783,13 +844,45 @@ VkPipeline VulkanDevice::pipelineFor(
         renderPassForMrt(formats, depth, colorCount, (1u << colorCount) - 1u,
                          true, samples, resolveMask) :
         renderPassFor(color, depth, true, true);   // any compatible load-op variant
+    if (d.buildInBackground) {
+        static std::counting_semaphore<64> slots(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 2, 8));
+        PipelineBuild* job = build.get();   // the variant keeps it alive until the result was taken
+        try {
+            job->result = std::async(std::launch::async, [job, device = device_, cache = pipelineCache_]() -> VkPipeline {
+                slots.acquire();
+                struct Release { ~Release() { slots.release(); } } release;
+                if (job->compiles) {
+                    SpirvProgram prog;
+                    if (!compileProgram(job->vs, job->fs, job->linear, prog)) { std::fprintf(stderr, "[gfx] UByte4 rescaled shader: %s\n", prog.error.c_str()); return VK_NULL_HANDLE; }
+                    const auto module = [&](const std::vector<uint32_t>& code) {
+                        auto info = vkStruct<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+                        info.codeSize = code.size() * 4;
+                        info.pCode = code.data();
+                        VkShaderModule m = VK_NULL_HANDLE;
+                        return vkCreateShaderModule(device, &info, nullptr, &m) == VK_SUCCESS ? m : VkShaderModule(VK_NULL_HANDLE);
+                    };
+                    job->modules = {module(prog.vertex), module(prog.fragment)};
+                    if (!job->modules.first || !job->modules.second) return VK_NULL_HANDLE;
+                    job->stages[0].module = job->modules.first;
+                    job->stages[1].module = job->modules.second;
+                }
+                VkPipeline made = VK_NULL_HANDLE;
+                return vkCreateGraphicsPipelines(device, cache, 1, &job->ci, nullptr, &made) == VK_SUCCESS ? made : VkPipeline(VK_NULL_HANDLE);
+            });
+            ++buildStats_.pending;
+            p.variants.push_back({key, VK_NULL_HANDLE, colorCount, formats, samples, resolveMask, build});
+            return VK_NULL_HANDLE;
+        } catch (const std::system_error&) {   // no thread to be had
+            if (job->compiles) return VK_NULL_HANDLE;
+        }
+    }
     VkPipeline pipe = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe) != VK_SUCCESS) {
         error_ = "vkCreateGraphicsPipelines failed";
         std::fprintf(stderr, "[gfx] Vulkan pipeline %s failed\n", d.label ? d.label : "");
         pipe = VK_NULL_HANDLE;
     }
-    p.variants.push_back({key, pipe, colorCount, formats, samples, resolveMask});
+    p.variants.push_back({key, pipe, colorCount, formats, samples, resolveMask, nullptr});
     return pipe;
 }
 
@@ -873,7 +966,11 @@ void VulkanDevice::setPipeline(PipelineHandle h) {
     }
     VkPipeline vp = pipelineFor(*p, passFormats_, passDepth_, hdr, actualColors,
                                 passSamples_, passResolveMask_);
-    if (!vp) return;
+    if (!vp) {   // failed, or still being compiled: skip the draws instead of using the pipeline before it
+        pipelineId_ = 0;
+        boundPipeline_ = VK_NULL_HANDLE;
+        return;
+    }
     pipelineId_ = h.id;
     boundPipeline_ = vp;
     vkCmdBindPipeline(slots_[size_t(slot_)].main, VK_PIPELINE_BIND_POINT_GRAPHICS, vp);

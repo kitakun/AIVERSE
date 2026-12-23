@@ -1013,6 +1013,7 @@ gfx::PipelineHandle Renderer3D::modelPipeline(const ModelItem& it, int phase, bo
         }
         if(surfaceRay)pd.label=tileReplay?"MACRO surface ray tile":"MACRO surface ray main";
         if(aoReplayExecuting_&&phase==1){pd.depthTest=true;pd.depthWrite=false;pd.depthEqualOnly=true;}
+        pd.buildInBackground=asyncPipelineCompiles_ && !warmingPipelines_;
         if (warmingPipelines_ || asyncPipelineCompiles_) {
             auto job=dev_->createPipelineAsync(pd);
             if (!job(ph)) { pendingModelPipes_.push_back({pkey,std::move(job)}); warmingPending_=true; return {}; }

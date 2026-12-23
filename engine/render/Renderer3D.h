@@ -1227,6 +1227,12 @@ public:
     // captures and benchmarks keep complete frames.
     void setAsyncPipelineCompiles(bool on) noexcept { asyncPipelineCompiles_ = on; }
     bool asyncPipelineCompiles() const noexcept { return asyncPipelineCompiles_; }
+    // Shaders and pipelines still being compiled in the background: what they draw is missing from the picture until this is 0.
+    size_t pendingPipelineCompiles() const {
+        size_t n = pendingModelPipes_.size() + (dev_ ? size_t(dev_->pipelineBuildStats().pending) : 0);
+        for (const auto& shader : modelShaders_) n += shader.second.job ? 1 : 0;
+        return n;
+    }
     bool pollPendingModelPipelineJobs();
     struct GpuWarmStats {
         size_t shaderJobs=0,pipelineJobs=0,colorVariants=0;
