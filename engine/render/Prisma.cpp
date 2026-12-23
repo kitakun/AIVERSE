@@ -1795,7 +1795,8 @@ Prisma::Target& Prisma::target(Sized& s, int role, int w, int h,bool compactRece
     Target& t = s.targets[role];
     const auto format = role==kMacroReceiverMetadata?
         (compactReceiver?gfx::PixelFormat::RGBA16F:gfx::PixelFormat::RGBA32F):
-        hdrFrame_ ? gfx::PixelFormat::RGBA16F : gfx::PixelFormat::RGBA8;
+        hdrFrame_ || (role>=kBloomDown&&role<kTilt0&&bloomLight_&&dev_->supports(gfx::PixelFormat::RGBA16F)) ?
+            gfx::PixelFormat::RGBA16F : gfx::PixelFormat::RGBA8;   // a glow as light fades below what 8 bits can hold
     if (t.tex.valid() && t.w == w && t.h == h && t.format == format) return t;
     if(role==kScene){
         auto it=s.targets.find(kLiveAlternateScene);
@@ -4307,11 +4308,15 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
     float bloomNorm = 1;
     const PrismaEffect* bloom = find(PrismaType::Bloom);
     if (bloom && program(kPrefilter).valid() && program(kDown).valid() && program(kUp).valid()) {
-        const BloomPlan plan = bloomPlan(quality_);
+        // A frame without HDR holds display colours: "light" squares them back to light, scaled so that white gives 1.
+        const bool asLight = !hdrFrame_ && bloom->get("light") > 0.5f;
+        const float lightGain = asLight ? 1.0f / std::max(1.0f - bloom->get("threshold"), 0.01f) : 0.0f;
+        const BloomPlan plan = bloomPlan(quality_, asLight);
         const char* chainFlag = std::getenv("AIVERSE_PRISMA_GRAPH_BLOOM_CHAIN");
         const bool chainEnabled = chainFlag && std::strcmp(chainFlag, "1") == 0;
         const char* poolFlag = std::getenv("AIVERSE_PRISMA_GRAPH_BLOOM_POOL");
         const bool pooledBloom = chainEnabled && poolFlag && std::strcmp(poolFlag, "1") == 0;
+        bloomLight_ = asLight;
         std::vector<Target> down;
         int lw = std::max(1, w / plan.startDiv), lh = std::max(1, h / plan.startDiv);
         for (int i = 0; i < plan.levels && lw >= 2 && lh >= 2; ++i, lw /= 2, lh /= 2) {
@@ -4381,7 +4386,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
                     if (binding.type == PrismaBloomPassType::Prefilter) {
                         put(bu.px, float(plan.startDiv) * 0.5f / float(w),
                             float(plan.startDiv) * 0.5f / float(h), flip, 0);
-                        put(bu.p0, bloom->get("threshold"), bloom->get("knee"), 0, 0);
+                        put(bu.p0, bloom->get("threshold"), bloom->get("knee"), lightGain, 0);
                     } else if (binding.type == PrismaBloomPassType::Downsample) {
                         pipeline = kDown;
                         put(bu.px, 1.0f / float(down[i-1].w),
@@ -4456,7 +4461,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
             SimpleU u{};
             const float spread = float(plan.startDiv) * 0.5f;
             put(u.px, spread / float(w), spread / float(h), flip, 0);
-            put(u.p0, bloom->get("threshold"), bloom->get("knee"), 0, 0);
+            put(u.p0, bloom->get("threshold"), bloom->get("knee"), lightGain, 0);
             // Stage 15: optionally route bloom's *first* prefilter pass
             // through the same graph/RHI contract used by experimental FXAA.
             // The remaining bloom down/up passes keep the existing path.
@@ -4956,6 +4961,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
                 const float* t = e->color("tint");
                 const float k = e->get("intensity") / std::max(bloomNorm, 1.0f);
                 for (int i = 0; i < 3; ++i) u.bloom[i] = t[i] * k;
+                u.lut[2] = !hdrFrame_ && e->get("light") > 0.5f ? 1.0f : 0.0f;
             }
             break;
         case PrismaType::SunShafts:

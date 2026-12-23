@@ -149,7 +149,7 @@ float prismaMs(const PrismaWork& w, const PrismaDeviceProfile& p);
 
 // Plans shared with the renderer.
 struct BloomPlan { int startDiv = 2; int levels = 4; };          // first level = size / startDiv
-BloomPlan bloomPlan(PrismaQuality tier);
+BloomPlan bloomPlan(PrismaQuality tier, bool light = false);   // light: two more levels for the long tail
 struct BlurPlan { int div = 2; int passes = 2; };               // tilt-shift blur
 BlurPlan tiltBlurPlan(PrismaQuality tier);
 struct ShaftsPlan { int div = 4; int samples = 16; };

@@ -12,7 +12,8 @@
 
 namespace aiverse::render::prisma {
 
-// Bloom bright pass + 4-tap downsample. px.xy = source texel * tap spread; p0 = threshold, knee.
+// Bloom bright pass + 4-tap downsample. px.xy = source texel * tap spread; p0 = threshold, knee, and for display
+// colours that glow as light: gain (0 = off).
 inline const char* kPrefilter = R"(
     vec2 uv = TUV(s);
     vec2 o = px.xy;
@@ -23,6 +24,15 @@ inline const char* kPrefilter = R"(
     float soft = clamp(br - p0.x + k, 0.0, 2.0 * k);
     soft = soft * soft / (4.0 * k + 0.0001);
     float w = max(soft, br - p0.x) / max(br, 0.0001);
+    if (p0.z > 0.0) {   // pixel by pixel: a line thinner than the blur keeps its glow
+        c = vec3(0.0);
+        for (int i = 0; i < 4; i++) {
+            vec2 at = vec2(i == 0 || i == 2 ? -0.5 : 0.5, i < 2 ? -0.5 : 0.5);
+            vec3 t = TEX0(uv + o * at).rgb;
+            c += t * t * (max(max(t.r, max(t.g, t.b)) - p0.x, 0.0) * p0.z * 0.25);
+        }
+        RETURN(vec4(c, 1.0));
+    }
     RETURN(vec4(c * w, 1.0));
 )";
 
@@ -607,7 +617,7 @@ inline const char* kFxaa = R"(
 //   filt    -, -, -, grain size              vig     vignette colour rgb, aberration
 //   bloom   bloom tint rgb, sharpen amount   shafts  shafts colour rgb, LUT intensity
 //   tilt    focus, width, falloff, -          fade    colour rgb, amount
-//   lut     size N, flipY, -, -               lbox    colour rgb, bars height
+//   lut     size N, flipY, bloom as light, -               lbox    colour rgb, bars height
 // Textures: 0 scene, 1 bloom, 2 tilt-shift blur, 3 sun shafts, 4 LUT.
 AIVERSE_WEB_SHADER_SOURCE(kCompositeHelpers,
     R"(
@@ -762,7 +772,8 @@ AIVERSE_WEB_SHADER_SOURCE(kComposite,
     }
 #endif
 #ifdef PF_BLOOM
-    col += TEX1(uv).rgb * bloom.rgb;
+    if (lut.z > 0.5) col = sqrt(col * col + TEX1(uv).rgb * bloom.rgb);
+    else col += TEX1(uv).rgb * bloom.rgb;
 #endif
 #ifdef PF_SHAFTS
     col += TEX3(uv).rgb * shafts.rgb;

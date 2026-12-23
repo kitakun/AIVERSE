@@ -41,6 +41,7 @@ std::vector<PrismaTypeDef> buildCatalog() {
         num("knee", 0.5f, 0, 1, "soft start of the threshold", "Мягкость порога"),
         num("intensity", 0.8f, 0, 4, "glow strength", "Сила"),
         num("radius", 0.6f, 0, 1, "glow spread", "Радиус"),
+        flag("light", false, "without HDR: add the glow as light, not to the display colour (bright edge, long soft tail; white glows at full intensity)", "Как свет"),
         col("tint", 1, 1, 1, 0, 2, "glow colour multiplier", "Цвет")}});
     c.push_back({T::SunShafts, "sunShafts", "Лучи солнца", "Light shafts from the sun through bright areas (radial blur towards the sun on screen).", C::Heavy, kHigh, {
         num("intensity", 0.6f, 0, 3, "strength", "Сила"),
@@ -713,10 +714,11 @@ const std::vector<PrismaDeviceProfile>& prismaProfiles() {
     return p;
 }
 
-BloomPlan bloomPlan(PrismaQuality t) {
-    if (t == PrismaQuality::High) return {2, 5};
-    if (t == PrismaQuality::Medium) return {4, 4};
-    return {4, 3};
+BloomPlan bloomPlan(PrismaQuality t, bool light) {
+    const int more = light ? 2 : 0;
+    if (t == PrismaQuality::High) return {2, 5 + more};
+    if (t == PrismaQuality::Medium) return {4, 4 + more};
+    return {4, 3 + more};
 }
 BlurPlan tiltBlurPlan(PrismaQuality t) { return t == PrismaQuality::High ? BlurPlan{2, 2} : BlurPlan{4, 2}; }
 ShaftsPlan shaftsPlan(PrismaQuality t) {
@@ -867,7 +869,7 @@ PrismaWork prismaEffectWork(const PrismaEffect& e, PrismaQuality tier, bool igno
                 (full ? 3 : 4) + dnPasses};
     }
     case T::Bloom: {
-        const BloomPlan b = bloomPlan(tier);
+        const BloomPlan b = bloomPlan(tier, e.get("light") > 0.5f);
         float a = 1.0f / float(b.startDiv * b.startDiv), u = 4 * a;   // prefilter: 4 taps per output pixel
         for (int i = 1; i < b.levels; ++i) u += 5 * a / float(1 << (2 * i));
         for (int i = 0; i < b.levels - 1; ++i) u += 9 * a / float(1 << (2 * i));

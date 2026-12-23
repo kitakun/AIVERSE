@@ -847,7 +847,7 @@ private:
     void collectLiveHdrReserve();
     PrismaQuality quality_ = PrismaQuality::Medium;
     bool enabled_ = true;
-    bool hdrFrame_ = false, sceneReady_ = false;
+    bool hdrFrame_ = false, sceneReady_ = false, bloomLight_ = false;
     // HDR target allocation failure: stay on the low-cost path for the
     // failed target sizes (bounded; several views may alternate sizes).
     // hdrFailed_ reflects the size of the current scenePass; a new size,
