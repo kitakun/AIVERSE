@@ -19,6 +19,7 @@ namespace aiverse::render::shaders {
 // GLSL: block / sampler names are parameters because each shader has its own slots.
 #define AIVERSE_GLSL_LIGHTS_AT(BLOCK, TEX) \
     "#ifndef AIVERSE_LIGHT_SHADOW\n#define AIVERSE_LIGHT_SHADOW(p, l, d) 1.0\n#endif\n" \
+    "#ifndef AIVERSE_LAMP_SHADOW\n#define AIVERSE_LAMP_SHADOW(uv, d) 1.0\n#endif\n" \
     "layout(std140) uniform " BLOCK " { vec4 l_map; vec4 l_info; vec4 l_cloud; vec4 l_sky; vec4 l_env; vec4 l_pos[8]; vec4 l_col[8]; vec4 l_gridOrigin; vec4 l_gridSize; vec4 l_giPoint; vec4 l_giSun; vec4 l_giSky; vec4 l_spot[8]; vec4 l_interiorInfo; vec4 l_interior[48]; vec4 l_lampShape[96]; };\n" \
     "uniform highp sampler2D " TEX ";\n" \
     "#ifdef AIVERSE_MOBILE_SINGLE_COMPARE\n" \
@@ -472,8 +473,19 @@ namespace aiverse::render::shaders {
     "/* The strongest lamp decides the step (a room full of lamps keeps its shape), shade = shadow of the key light. */\n" \
     "/* Hook 29: l_lampShape = per lamp the half sizes of its panel (distance is taken from the nearest point of it) and the room */\n" \
     "/* its light stays in; [0] = the ramp: steps, softness, weight of the surface angle, brightness of the low steps. */\n" \
-    "vec3 toonLamps(vec3 wpos, vec3 n, float shT, float shade, vec3 mapLight) {\n" \
-    "    vec3 c = vec3(0.0); float strongest = 0.0, total = 0.0;\n" \
+    "/* Hook 34: steps = 0 is the Unity cel rule (white over midT, midC over shT, else black, per N.L * distance falloff). A lamp */\n" \
+    "/* with a shadow tile (l_lampShape[i].z = tile + 1, w = strength) is seen through its own downward map, 2 x 2 tiles in the sun */\n" \
+    "/* shadow texture; [1] = tangent of the half angle, near, far, light left in the shadow. The strongest lamp of a pixel decides: */\n" \
+    "/* a pixel is in the shadow or it is not. */\n" \
+    "float lampSeen(vec4 lamp, vec3 from) {\n" \
+    "    vec4 view = l_lampShape[1]; float h = -from.y; if (lamp.z < 0.5 || h <= view.y * 1.05) return 1.0;\n" \
+    "    vec2 uv = vec2(-from.x, from.z) / (h * view.x); if (max(abs(uv.x), abs(uv.y)) > 0.985) return 1.0;\n" \
+    "    float tile = lamp.z - 1.0, row = floor(tile * 0.5); uv = uv * 0.5 + 0.5;\n" \
+    "    uv = vec2((tile - row * 2.0 + uv.x) * 0.5, 1.0 - (row + 1.0 - uv.y) * 0.5);\n" \
+    "    h *= 0.992; return mix(1.0, step(0.5, AIVERSE_LAMP_SHADOW(uv, view.z * (h - view.y) / ((view.z - view.y) * h))), step(0.05, lamp.w));\n" \
+    "}\n" \
+    "vec3 toonLamps(vec3 wpos, vec3 n, float midT, float shT, vec3 midC, float shade, vec3 mapLight) {\n" \
+    "    vec3 c = vec3(0.0); float strongest = 0.0, total = 0.0, seen = 0.0, weight = 0.0; vec3 lit = vec3(0.0); bool cel = l_lampShape[0].x < 0.5;\n" \
     "    int cnt = int(l_interiorInfo.w);\n" \
     "    for (int i = 1; i < 48; ++i) {\n" \
     "        if (i >= cnt) break;\n" \
@@ -485,21 +497,25 @@ namespace aiverse::render::shaders {
     "        float r = floor(rest / 262144.0) * 0.5; rest = mod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = inversesqrt(max(d2, 1e-6));\n" \
-    "        a *= a * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l_lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l_lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        vec3 e = vec3(floor(rest / 4096.0), floor(mod(rest, 4096.0) / 64.0), mod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
+    "        if (m > weight) { weight = m; seen = float(i); lit = lamp.xyz; }\n" \
     "    }\n" \
-    "    float t = (strongest * 0.9 + total * 0.1) * 0.8;\n" \
+    "    float t = cel ? strongest : (strongest * 0.9 + total * 0.1) * 0.8;\n" \
+    "    float dark = 1.0;\n" \
+    "    if (weight > shT) { vec3 from = wpos - lit; dark = mix(l_lampShape[1].w, 1.0, lampSeen(l_lampShape[int(seen) * 2], from + n * (0.03 + 0.012 * length(from)))); }\n" \
     "    float away = smoothstep(max(l_interior[0].w - 14.0, 0.0), max(l_interior[0].w - 8.0, 1.0), distance(wpos, l_interior[0].xyz));\n" \
     "    float farLight = max(max(mapLight.r, mapLight.g), mapLight.b);\n" \
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return vec3(0.0);\n" \
+    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, vec3(1.0), smoothstep(midT, midT + l_lampShape[0].y, t)) * (smoothstep(shT, shT + l_lampShape[0].y, t) * dark);\n" \
     "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
     "    float steps = l_lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
     "    float level = (k - 1.0 + smoothstep(0.0, l_lampShape[0].y, x - (k - 1.0))) / steps;\n" \
     "    float hue = max(max(c.r, c.g), c.b);\n" \
-    "    return hue > 1e-5 ? c / hue * (level * mix(l_lampShape[0].w, 1.3, level)) : vec3(0.0);\n" \
+    "    return hue > 1e-5 ? c / hue * (level * mix(l_lampShape[0].w, 1.3, level) * dark) : vec3(0.0);\n" \
     "}\n" \
     "vec3 toonLights(vec3 wpos, vec3 n, float midT, float shT, float falloff, vec3 midC, float shade) {\n" \
     "    if (useStaticLightGrid()) { vec3 Lk; vec3 Ck = keyLight(wpos, n, Lk); return Ck * toonBand(max(dot(n, Lk), 0.0), midT, shT, midC, vec3(0.0)); }\n" \
@@ -522,7 +538,7 @@ namespace aiverse::render::shaders {
     "        vec3 m = texture(" TEX ", uv).rgb * (l_info.y * fade);\n" \
     "        c += m * toonMapFacing(n);\n" \
     "    }\n" \
-    "    if (l_interiorInfo.w > 1.5) return toonLamps(wpos, n, shT, shade, c);\n" \
+    "    if (l_interiorInfo.w > 1.5) return toonLamps(wpos, n, midT, shT, midC, shade, c);\n" \
     "    float lum = max(max(c.r, c.g), c.b);\n" \
     "    return lum > 1e-4 ? (c / lum) * toonRamp(lum, shT) : vec3(0.0);\n" \
     "}\n"
@@ -950,9 +966,9 @@ namespace aiverse::render::shaders {
     "static float3 toonBand(float t, float midT, float shT, float3 midC, float3 shC) { return t <= shT ? shC : (t <= midT ? midC : float3(1.0)); }\n" \
     "static float toonRamp(float t, float shT) { return t <= shT ? 0.0 : min(ceil(t * 4.0) * 0.25, 1.5); }\n" \
     "static float toonMapFacing(float3 n) { return n.y >= 0.0 ? 0.75 + 0.25 * n.y : 0.75 * (1.0 + n.y); }\n" \
-    "/* Toon lamps (hook 26): same as the GLSL toonLamps. */\n" \
-    "static float3 toonLamps(constant LightU& l, float3 wpos, float3 n, float shT, float shade, float3 mapLight) {\n" \
-    "    float3 c = float3(0.0); float strongest = 0.0, total = 0.0;\n" \
+    "/* Toon lamps (hook 26): same as the GLSL toonLamps, without the lamp shadows of hook 34. */\n" \
+    "static float3 toonLamps(constant LightU& l, float3 wpos, float3 n, float midT, float shT, float3 midC, float shade, float3 mapLight) {\n" \
+    "    float3 c = float3(0.0); float strongest = 0.0, total = 0.0; bool cel = l.lampShape[0].x < 0.5;\n" \
     "    int cnt = int(l.interiorInfo.w);\n" \
     "    for (int i = 1; i < 48; ++i) {\n" \
     "        if (i >= cnt) break;\n" \
@@ -964,16 +980,17 @@ namespace aiverse::render::shaders {
     "        float r = floor(rest / 262144.0) * 0.5; rest = fmod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = rsqrt(max(d2, 1e-6));\n" \
-    "        a *= a * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l.lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l.lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        float3 e = float3(floor(rest / 4096.0), floor(fmod(rest, 4096.0) / 64.0), fmod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
     "    }\n" \
-    "    float t = (strongest * 0.9 + total * 0.1) * 0.8;\n" \
+    "    float t = cel ? strongest : (strongest * 0.9 + total * 0.1) * 0.8;\n" \
     "    float away = smoothstep(max(l.interior[0].w - 14.0, 0.0), max(l.interior[0].w - 8.0, 1.0), distance(wpos, l.interior[0].xyz));\n" \
     "    float farLight = max(max(mapLight.r, mapLight.g), mapLight.b);\n" \
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return float3(0.0);\n" \
+    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, float3(1.0), smoothstep(midT, midT + l.lampShape[0].y, t)) * smoothstep(shT, shT + l.lampShape[0].y, t);\n" \
     "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
     "    float steps = l.lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
     "    float level = (k - 1.0 + smoothstep(0.0, l.lampShape[0].y, x - (k - 1.0))) / steps;\n" \
@@ -1001,7 +1018,7 @@ namespace aiverse::render::shaders {
     "        float3 m = lm.sample(ls, uv).rgb * (l.info.y * fade);\n" \
     "        c += m * toonMapFacing(n);\n" \
     "    }\n" \
-    "    if (l.interiorInfo.w > 1.5) return toonLamps(l, wpos, n, shT, shade, c);\n" \
+    "    if (l.interiorInfo.w > 1.5) return toonLamps(l, wpos, n, midT, shT, midC, shade, c);\n" \
     "    float lum = max(max(c.r, c.g), c.b);\n" \
     "    return lum > 1e-4 ? (c / lum) * toonRamp(lum, shT) : float3(0.0);\n" \
     "}\n")

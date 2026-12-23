@@ -5046,7 +5046,9 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
             float lensScale = e->get("scale");
             if (e->get("autoScale") > 0.5f) lensScale = std::clamp(std::max(lensScale, prismaLensAutoScale(e->get("distortion"))), 0.5f, 2.0f);
             put(u.distort0, e->get("distortion"), e->get("panini"), lensScale, float(compW) / float(compH));
-            put(u.distort1, tanX, tanY, e->get("chromatic"), 0);
+            const float bounce = e->get("bounce");
+            const auto packed = [&](float v) { return std::floor((std::clamp(v * bounce, -1.0f, 1.0f) + 1.0f) * 2047.0f); };
+            put(u.distort1, tanX, tanY, e->get("chromatic"), bounce > 0 ? packed(edgeSway_.x) * 4096.0f + packed(edgeSway_.y) : 0.0f);
             break;
         }
         case PrismaType::HeatHaze: {

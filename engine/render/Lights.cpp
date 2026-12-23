@@ -584,6 +584,37 @@ void LightSystem::pickPixelLights() {
     u_.info[0] = float(n);
 }
 
+namespace {
+constexpr float kLampShadowTan = 3.2f, kLampShadowNear = 0.3f, kLampShadowFar = 24.0f;   // 145 degrees: a lamp under a 4 m ceiling reaches 13 m
+}
+// The lamps that cast shadows this frame. A lamp fades in by how much nearer it is than the first one left out, so walking
+// past a lamp never switches a shadow on at full strength.
+size_t LightSystem::pickLampShadows() {
+    lampShadows_.clear();
+    if (!toonLampShadows() || quality_ == LightQuality::Off || !interiorVolumes_.empty()) return 0;
+    std::vector<std::pair<float, uint32_t>> order;
+    for (uint32_t i = 0; i < lights_.size(); ++i) {
+        const PointLight& l = lights_[i];
+        const float dx = l.pos.x - focus_.x, dz = l.pos.z - focus_.z, away = std::sqrt(dx * dx + dz * dz);
+        if (l.shadowMode == ShadowVisibilityMode::Off || l.pos.y < focus_.y || away >= lampShadowRange_) continue;
+        const bool walls = l.room.z > l.room.x && l.room.w > l.room.y;
+        const bool sameRoom = !walls || (focus_.x >= l.room.x && focus_.x <= l.room.z && focus_.z >= l.room.y && focus_.z <= l.room.w);
+        order.push_back({away + (sameRoom ? 0.0f : 4.0f), i});
+    }
+    std::sort(order.begin(), order.end());
+    const size_t count = std::min(order.size(), size_t(lampShadowLimit_));
+    const float limit = std::min(order.size() > count ? order[count].first : lampShadowRange_, lampShadowRange_);
+    for (size_t k = 0; k < count; ++k)
+        lampShadows_.push_back({lights_[order[k].second].pos, std::clamp((limit - order[k].first) / 1.5f, 0.0f, 1.0f)});
+    return lampShadows_.size();
+}
+
+mat4 LightSystem::lampShadowMatrix(size_t tile) const {
+    const float3 at = lampShadows_[tile].pos;
+    return mat4::perspective(2.0f * std::atan(kLampShadowTan), 1.0f, kLampShadowNear, kLampShadowFar, dev_->info().clipDepthZeroToOne) *
+           mat4::lookAt(at, at + float3{0, -1, 0}, float3{0, 0, 1});
+}
+
 // The nearest lamps for the toon shader (LightShaders.h toonLamps has the layout), measured from a point ahead of the
 // view target. Lamps at almost the same place (doubled fixtures) count once, as the stronger one.
 void LightSystem::packToonLamps() {
@@ -614,6 +645,8 @@ void LightSystem::packToonLamps() {
         float* shape = toonShape_[(count - 1) * 2];
         const bool walls = l.room.z > l.room.x && l.room.w > l.room.y;
         shape[0] = l.panelX; shape[1] = l.panelZ; shape[2] = shape[3] = 0;
+        for (size_t tile = 0; tile < lampShadows_.size(); ++tile)
+            if (length(lampShadows_[tile].pos - l.pos) < 0.01f) { shape[2] = float(tile + 1); shape[3] = lampShadows_[tile].strength; }
         shape[4] = walls ? l.room.x : -1e6f; shape[5] = walls ? l.room.y : -1e6f; shape[6] = walls ? l.room.z : 1e6f; shape[7] = walls ? l.room.w : 1e6f;
     }
     toonLamps_[0][0] = centre.x; toonLamps_[0][1] = centre.y; toonLamps_[0][2] = centre.z; toonLamps_[0][3] = reach;
@@ -861,7 +894,9 @@ gfx::TextureHandle LightSystem::prepareUniforms() {
         static_assert(sizeof toonLamps_==sizeof u_.interior);
         std::memcpy(u_.interior,toonLamps_,sizeof toonLamps_);
         static_assert(sizeof toonShape_==sizeof u_.lampShape);
-        std::memcpy(u_.lampShape,toonShape_,sizeof toonShape_);std::memcpy(u_.lampShape,&toonRamp_,sizeof toonRamp_);u_.interiorInfo[3]=float(toonLampCount_);
+        std::memcpy(u_.lampShape,toonShape_,sizeof toonShape_);std::memcpy(u_.lampShape,&toonRamp_,sizeof toonRamp_);
+        const float4 view{kLampShadowTan,kLampShadowNear,kLampShadowFar,lampShadowLight_};std::memcpy(u_.lampShape[1],&view,sizeof view);
+        u_.interiorInfo[3]=float(toonLampCount_);
     }
     u_.interiorInfo[1]=nereidReflectionSuppression_;
     u_.interiorInfo[2]=nereidDualReflectionReady()?secondaryMix_:0.f;

@@ -385,6 +385,9 @@ public:
     // game.json "postfx" then the map's (either may be null); problems go to `issues`.
     void configure(const Json& game, const Json& map, std::vector<std::string>* issues = nullptr);
     // Negative resumes the steady presentation clock; nonnegative freezes fog advection.
+    // Which way the corners of lensDistortion "bounce" lean, -1..1 each; the caller animates it.
+    void setEdgeSway(float2 sway) { edgeSway_=sway; }
+    float2 edgeSway_{0,0};
     void setLocalFogTime(double seconds) { fogTime_=seconds; }
     void setLocalFog(LocalFogSettings s) { fogSettings_=s; }
     // One-shot external world-space scene radiance contribution. The caller

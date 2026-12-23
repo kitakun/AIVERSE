@@ -2994,6 +2994,7 @@ private:
     void renderMacroOpaqueTiles(const gfx::PassDesc& mainPass, int sw, int sh, bool macroCommandsComplete);
 
     void renderReflection();        // water planar reflection (Renderer3DReflect.cpp, lighting agent)
+    void renderLampShadowMaps();    // hook 34, Renderer3DShadows.cpp
     void renderSpotShadow();        // depth of the casters seen from the main spot light (same file)
     // planar mirrors (Renderer3DMirror.cpp): reflection pass before the main pass, surface after the opaque scene
     bool initPlanarMirrors();

@@ -400,6 +400,8 @@ namespace aiverse::render::shaders {
     "uniform highp sampler2D tex0;\n" \
     AIVERSE_GLSL_SUN_FILTER("tex0") \
     "#endif\n" \
+    "float lampShadowAt(vec2 uv, float d) { if (u_shadow.x > 0.5) uv.y = 1.0 - uv.y; return sunCompare(uv, d); }   // LightShaders.h: toon lamps, hook 34\n" \
+    "#define AIVERSE_LAMP_SHADOW(uv, d) lampShadowAt(uv, d)\n" \
     "// Soft shadows: rotated Poisson-disc PCF over bilinear 2x2 compare taps.\n" \
     "//   u_quality.x taps (1 / 4 / 8 / 16), u_quality.z filter radius in shadow UV, u_quality.w normal offset (world)\n" \
     "const vec2 kDisk[24] = vec2[24](\n" \

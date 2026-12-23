@@ -633,7 +633,8 @@ PF_FN vec3 pfDisplay(vec3 c, vec4 filt) {
     }
     return c;
 }
-// Lens distortion (lensDistortion): d0 = (k, panini, scale, aspect), d1 = (tan half fov x, y, chromatic, -).
+// Lens distortion (lensDistortion): d0 = (k, panini, scale, aspect), d1 = (tan half fov x, y, chromatic, sway).
+// sway = 4096 * (x + 1) * 2047 + (y + 1) * 2047, 0 = none: the corners it leans to bend more, the others less.
 // Panini_Generic of the Unity/UE post stacks; then radial barrel (k > 0) / pincushion (k < 0).
 PF_FN vec2 pfLensDistort(vec2 sp, vec4 d0, vec4 d1) {
     vec2 c = (sp - vec2(0.5)) * 2.0 / max(d0.z, 0.0001);
@@ -651,7 +652,9 @@ PF_FN vec2 pfLensDistort(vec2 sp, vec4 d0, vec4 d1) {
     }
     vec2 a = c * vec2(d0.w, 1.0);
     float r2 = dot(a, a) / (d0.w * d0.w + 1.0);
-    c *= 1.0 + d0.x * r2;
+    float bend = 1.0;
+    if (d1.w > 0.5) bend += dot(vec2(floor(d1.w / 4096.0), mod(d1.w, 4096.0)) / 2047.0 - vec2(1.0), clamp(c, vec2(-1.0), vec2(1.0)));
+    c *= 1.0 + d0.x * r2 * max(bend, 0.0);
     return c * 0.5 + vec2(0.5);
 }
 // Shockwave ring offset (heatHaze): w = (centre uv, radius, thickness), uv units of height.

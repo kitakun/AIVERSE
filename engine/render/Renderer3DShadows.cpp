@@ -1033,6 +1033,7 @@ void Renderer3D::uploadFrameUniforms(bool forShadow,CustomSunFrame* snapshot) {
         f.sunFar[3] = texel * 1.5f;
     }
     static const bool noSample = [] { const char* e = std::getenv("AIVERSE_SHADOW_SAMPLE"); return e && *e == '0'; }();
+    if (lights.toonLampShadows()) f.quality[1] = 0.0f;   // hook 34: the map holds the lamps' shadows, not the sun's
     if (noSample) f.quality[1] = 0.0f;   // testing: the shadow pass runs, the lit shaders do not read it
     bool extended=false;
     if(!forShadow&&!snapshot&&sunVsmColourResourcesCurrent()){
@@ -1106,7 +1107,41 @@ void Renderer3D::bindTraceTextures() {
 
 // Sun shadow map: the ordinary opaque meshes, model casters and custom shadow callbacks in one depth pass.
 // render() calls it first among the shadow passes (section shadow.sun).
+// Hook 34: the shadow map holds what is under the nearest lamps instead of the sun's view, one tile per lamp.
+void Renderer3D::renderLampShadowMaps() {
+    gfx::PassDesc pass;
+    pass.depthTarget = shadowMap_;
+    pass.clearColorEnabled = false;
+    pass.clearDepthEnabled = true;
+    const size_t tiles = lights.pickLampShadows();
+    const mat4 sunMatrix = lightViewProj_;
+    const int size = shadowSize_ / 2;
+    dev_->beginPass(pass);
+    auxiliaryModelPass_ = true;   // cull the casters again for every lamp
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        lightViewProj_ = lights.lampShadowMatrix(tile);
+        dev_->setViewport({int(tile % 2) * size, int(tile / 2) * size, size, size});
+        dev_->setPipeline(shadowPipe_);
+        uploadFrameUniforms(true);
+        for (const auto& it : items_) {
+            if (it.flags & (kDrawNoCastShadow | kDrawUnlit) || it.color.w < 0.99f) continue;
+            DrawUniforms u{};
+            std::memcpy(u.model, it.model.m, sizeof u.model);
+            dev_->setUniforms(0, &u, sizeof u);
+            dev_->setVertexBuffer(it.mesh->vb);
+            dev_->setIndexBuffer(it.mesh->ib);
+            dev_->drawIndexed(it.mesh->indexCount);
+            ++drawCalls_;
+        }
+        renderModels(0);
+    }
+    auxiliaryModelPass_ = false;
+    lightViewProj_ = sunMatrix;
+    dev_->endPass();
+}
+
 void Renderer3D::renderSunShadowMap() {
+    if (quality_ != ShadowQuality::Off && shadowMap_.valid() && lights.toonLampShadows()) { renderLampShadowMaps(); return; }
     if (quality_ != ShadowQuality::Off && shadowMap_.valid()) {
         gfx::PassDesc sp;
         sp.depthTarget = shadowMap_;

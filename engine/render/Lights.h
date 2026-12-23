@@ -171,9 +171,18 @@ public:
     // Toon materials shade the nearest lamps per pixel (hook 26): up to 47, packed into the interior volume slots, so it
     // only works while there are no interior volumes. Off by default; the light map stays the fallback for far lamps.
     void setToonLamps(bool on, int maxLamps = 47) { toonLampLimit_ = on ? std::clamp(maxLamps, 1, 47) : 0; }
-    // Hook 29: steps of the ramp (1..8), softness of their edges (0..0.5), how much the surface angle counts (0..1), brightness of the low steps (0..1).
+    // Hook 34: the `lamps` (up to 4) toon lamps nearest to the view target that allow it (shadowMode not Off) cast shadows, each through
+    // its own map of what is below it; they replace the sun shadow map. `range`: beyond it (metres, seen from above) a shadow has faded
+    // out; `light`: what is left in a shadow (0 = black). 0 lamps = off. Not on Metal yet.
+    void setToonLampShadows(int lamps, float range, float light) {
+        lampShadowLimit_ = std::clamp(lamps, 0, 4); lampShadowRange_ = std::max(range, 1.0f); lampShadowLight_ = std::clamp(light, 0.0f, 1.0f);
+    }
+    bool toonLampShadows() const { return lampShadowLimit_ > 0 && toonLampLimit_ > 0; }
+    size_t pickLampShadows();                    // before the shadow pass; how many tiles to draw
+    mat4 lampShadowMatrix(size_t tile) const;    // tile 0..3 = left to right, top to bottom in a 2 x 2 atlas
+    // Hook 29: steps of the ramp (1..8; 0 = the material's own cel thresholds, hook 34), softness of their edges (0..0.5), how much the surface angle counts (0..1), brightness of the low steps (0..1).
     void setToonRamp(float steps, float softness, float facing, float low) {
-        toonRamp_ = {std::clamp(std::round(steps), 1.0f, 8.0f), std::clamp(softness, 0.001f, 0.5f), std::clamp(facing, 0.0f, 1.0f), std::clamp(low, 0.0f, 1.0f)};
+        toonRamp_ = {std::clamp(std::round(steps), 0.0f, 8.0f), std::clamp(softness, 0.001f, 0.5f), std::clamp(facing, 0.0f, 1.0f), std::clamp(low, 0.0f, 1.0f)};
     }
     void setUnlitTint(float3 t) { unlitTint_ = t; }  // 2D sprites have no sun: day/night is a tint
     float nightGlow() const { return nightGlow_; }
@@ -360,6 +369,10 @@ private:
     std::vector<InteriorVolume> interiorVolumes_;
     void packToonLamps();
     float toonShape_[96][4]{};
+    struct LampShadow { float3 pos; float strength = 0; };
+    std::vector<LampShadow> lampShadows_;        // one per tile, this frame
+    int lampShadowLimit_ = 0;
+    float lampShadowRange_ = 14, lampShadowLight_ = 0.15f;
     float4 toonRamp_{4, 0.05f, 1, 0.35f};
     int toonLampLimit_ = 0, toonLampCount_ = 0;   // entries in toonLamps_, the centre included
     float toonLamps_[48][4]{};
