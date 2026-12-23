@@ -911,6 +911,7 @@ struct App {
     // characters); the sent yaw / pitch aim the character at it. sentYaw / sentPitch = the last submitted aim (turns).
     bool aimValid=false;Vec3 aimPoint{};float sentYaw=0,sentPitch=0;
     net::authority::Snapshot previousSnapshot,received;uint32_t lastSnapshotTick=0;double snapshotAge=0;
+    std::set<int> heldKeys;   // hook 47
     std::vector<int> framePresses;   // platform::Key values pressed since the last frame (ActorClientExtension::input)
     std::vector<std::string> activeExtensions;uint32_t extensionTableSeen=0;   // actor extensions the map's setup activated (ActorClientExtension.h)
     bool extensionActive(const std::string& name) const {return std::find(activeExtensions.begin(),activeExtensions.end(),name)!=activeExtensions.end();}
@@ -1665,6 +1666,8 @@ struct App {
             fireHeld=fireQueued=jumpQueued=aimHeld=false;input.buttons=0;
             return;
         }
+        if(e.type==E::KeyUp)heldKeys.erase(int(e.key));
+        else if(e.type==E::KeyDown&&e.key!=K::Unknown)heldKeys.insert(int(e.key));
         if(e.type==E::KeyDown&&!e.repeat&&!settingsOpen&&e.key!=K::Unknown&&framePresses.size()<16)framePresses.push_back(int(e.key));
         if(settingsOpen) {
             if(rebindMapping && e.type==E::KeyDown && !e.repeat) {
@@ -1845,7 +1848,7 @@ struct App {
                 look.motion(stick->value.x*scaled,stick->value.y*scaled,aimHeld);
             }
         }else{
-            inputAdapter.focusLost();
+            inputAdapter.focusLost();heldKeys.clear();
             input.buttons=0;input.action=actor::Action::None;
             fireHeld=fireQueued=jumpQueued=aimHeld=false;
         }
@@ -1854,6 +1857,7 @@ struct App {
             for(const auto& e:actor::actorClientExtensions())if(e.input&&extensionActive(e.name)) {
                 actor::ClientInputContext ic;ic.dt=float(std::min(dt,0.25));ic.tick=client->snapshot().tick;ic.slot=client->predicted().slot;
                 ic.keyPressed=[&](int key){return std::find(framePresses.begin(),framePresses.end(),key)!=framePresses.end();};
+                ic.keyHeld=[&](int key){return heldKeys.contains(key);};
                 e.input(ic);
                 if(ic.sent){input.action=actor::Action::Extension;input.argument=ic.packed;}
             }

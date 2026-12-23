@@ -133,6 +133,9 @@ struct ClientInputContext {
     // window is open or the game is not being played.
     std::function<bool(int key)> keyPressed;
     bool pressed(int key) const {return keyPressed&&keyPressed(key);}
+    // Hook 47: true while the key is down, under the same conditions: tells a tap from a hold.
+    std::function<bool(int key)> keyHeld;
+    bool held(int key) const {return keyHeld&&keyHeld(key);}
     // Sends command `commandId` with a 16-bit argument in this frame's input (Input.action=Extension,
     // Input.argument=commandId<<16|arg).
     void command(uint16_t commandId,uint16_t arg=0){
