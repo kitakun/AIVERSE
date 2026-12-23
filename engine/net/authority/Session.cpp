@@ -423,7 +423,8 @@ void Client::applyExtensions() {
     }
     if(extInbox_.size()>4096)extInbox_.erase(extInbox_.begin(),extInbox_.end()-4096);
 }
-void Client::predict(const actor::Input& input) {
+void Client::predict(const actor::Input& sent) {
+    actor::Input input=sent;actor::applyPace(input,pace_);   // hook 46
     // Never predict into a missing cell; keep authoritative pose until collision is available.
     const auto radius=config_.motor.sprintSpeed/Real::fromInt(config_.tickRate)+8_fx;
     Vec3 extent{radius,radius,radius};

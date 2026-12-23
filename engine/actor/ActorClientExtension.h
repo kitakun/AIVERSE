@@ -174,6 +174,10 @@ struct ActorClientExtension {
     std::function<std::string(uint8_t slot)> characterLook;
     // Hook 21: extra numeric parameters for the character's animation graph, asked once per frame and character.
     std::function<void(uint8_t slot,const std::function<void(const char* name,float value)>& set)> characterInputs;
+    // Hook 46: the client half of ActorExtension::movePace, asked for the local player every frame.
+    std::function<int32_t(uint8_t slot)> movePace;
+    // Hook 43: the montage (rules.actor.visual, "montages" of the look) this character starts now, null for none. Asked once per frame.
+    std::function<const char*(uint8_t slot)> characterMontage;
     // Hook 21: true = the character is not drawn now (it is aboard something, or a cutscene does without it). Drawing only.
     std::function<bool(uint8_t slot,const Vec3& feet)> hidesCharacter;
     // Hook 35: what the character in `slot` wears when it has the look named `look`; null = nothing. Asked per frame and
@@ -184,6 +188,9 @@ struct ActorClientExtension {
     // Hook 22: true = the HUD needs the mouse now (a button in ui/hud.rml, which calls the Lua function actor_command(id[,arg])
     // to send an extension command). The pointer is freed and looking / shooting stop until it is false again.
     std::function<bool()> wantsCursor;
+    // Hook 44: asked every frame, also when nobody plays (no pointer lock, a menu): an extension command to send (id<<16|argument), or
+    // nothing. `loading`: models and pipelines still being prepared, as state.loading of the HUD.
+    std::function<std::optional<uint32_t>(size_t loading,float dt)> report;
 };
 namespace detail { inline std::vector<ActorClientExtension>& clientExtensionRegistry(){static std::vector<ActorClientExtension> r;return r;} }
 // Replaces a registration of the same name. Register before the client starts.

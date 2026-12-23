@@ -70,6 +70,8 @@ struct MotorConfig {
 };
 
 // Hook 30: the motor where gravity is "scale" times the usual one.
+// Hook 46: walking input at `pace` thousandths of the speed.
+inline void applyPace(Input& in,int32_t pace){if(pace<1000){in.forward=in.forward*pace/1000;in.right=in.right*pace/1000;}}
 inline MotorConfig motorAt(MotorConfig c,Real scale){c.gravity=c.gravity*scale;return c;}
 // ---- character components (defaults = a freshly spawned character)
 struct CharacterId { uint8_t slot=0,team=0; uint32_t life=1; int32_t kills=0; };

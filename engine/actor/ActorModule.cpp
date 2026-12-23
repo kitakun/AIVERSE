@@ -637,6 +637,9 @@ void ActorHost::tick(Simulation& sim) {
         Input input=a.input;
         if(sim.tick()-a.lastInputTick>config_.inputTimeout){input.forward=input.right=0;input.buttons=0;input.action=Action::None;}
         if(config_.systems.enabled)actorSystems(sim,a,input);
+        int32_t pace=1000;   // hook 46
+        for(const auto& e:extensions_)if(e.movePace)pace=std::clamp(e.movePace(sim,a.slot),0,pace);
+        applyPace(input,pace);
         if(!a.vehicle){
             const auto& motor=motorAt(config_.motor,gravityScale(sim,a.pos));   // hook 30
             if(config_.locomotion)moveActorModes(a,*sim.world().tryGet<LocomotionBody>(a.entity),input,motor,*config_.locomotion,collision_,sim.dt(),config_.worldLimit,locomotionMap_.get());

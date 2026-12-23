@@ -92,6 +92,7 @@ public:
     const world::AsyncChunkStream::Status* streamingStatus()const{return streamedCollision_?&streamedCollision_->status():nullptr;}
     void poll(uint64_t now);
     bool submit(actor::Input input);
+    void setPace(int32_t pace){pace_=std::clamp(pace,0,1000);}   // hook 46: of the local player
     const Snapshot& snapshot()const{return latest_;}
     const actor::CharacterSnapshot& predicted()const{return predicted_;}
     // Predicted locomotion mode state (rules `locomotion`); default-constructed without it.
@@ -115,6 +116,7 @@ private:
     std::shared_ptr<const world::LocomotionMap> locomotionMap_;
     std::unique_ptr<Conn> conn_;
     Snapshot latest_;
+    int32_t pace_=1000;
     actor::CharacterSnapshot predicted_;
     actor::LocomotionBody predictedLocomotion_;
     std::deque<actor::Input> pending_;

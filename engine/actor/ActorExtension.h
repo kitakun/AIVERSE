@@ -202,6 +202,11 @@ struct ActorExtension {
     // freeze: no movement, no stance change, no firing, only Prone survives. Read-only: decide from the extension's World state.
     // Empty or false everywhere: bytes and behaviour are those of the unextended host.
     std::function<bool(const Simulation&,uint8_t slot)> holdsCharacter;
+    // Hook 43: true = the hands are busy: the weapon does nothing this tick (no shot, blow, reload or change), moving goes on.
+    std::function<bool(const Simulation&,uint8_t slot)> holdsHands;
+    // Hook 46: how fast this character walks and runs now, in thousandths (1000 = as always, 0..1000). The slowest answer counts. The
+    // client half (ActorClientExtension::movePace) must answer the same for the local player, or prediction and server disagree.
+    std::function<int32_t(const Simulation&,uint8_t slot)> movePace;
     // Hook 20: true = `botGoal` drives this slot this tick even when a player is connected to it (an autopilot); the player's own
     // input is replaced. Needs `rules.actor.bots` (Config::bots). Asked per character every tick; read-only like holdsCharacter.
     std::function<bool(const Simulation&,uint8_t slot)> drivesSlot;

@@ -328,6 +328,7 @@ void ActorHost::actorSystems(Simulation& sim,CharacterRef a,Input& input) {
     bool frozen=config_.mode=="bomb"&&(s.match.end||now<s.match.start+c.freezeTicks);
     for(const auto& e:extensions_)if(!frozen&&e.holdsCharacter&&e.holdsCharacter(sim,a.slot))frozen=true;   // hook 18
     a.frozen=frozen;
+    for(const auto& e:extensions_)if(e.holdsHands&&e.holdsHands(sim,a.slot)){input.buttons&=~uint32_t(Fire|Reload|WeaponMask|Melee|Block);break;}   // hook 43
     if(input.action!=Action::None&&(!frozen||input.action==Action::Buy))action(sim,a,input.action,input.argument);
     a.input.action=Action::None;
     if(a.activeAction!=Action::None) {
