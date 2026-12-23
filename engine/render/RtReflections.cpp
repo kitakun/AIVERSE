@@ -15,7 +15,7 @@
 
 namespace aiverse::render {
 
-static_assert(sizeof(LightUniforms) == sizeof(float) * 332, "RtFrameResources::lightBlock mirrors LightUniforms");
+static_assert(sizeof(LightUniforms) == sizeof(float) * 716, "RtFrameResources::lightBlock mirrors LightUniforms");
 
 float rtSrgbDecode(float c) {
     c = std::max(c, 0.0f);
@@ -224,7 +224,7 @@ bool RtReflectionPass::dispatch(const RtFrameResources& scene, const RtReflectio
     }
     u.fog[0] = v.fogColor[0]; u.fog[1] = v.fogColor[1]; u.fog[2] = v.fogColor[2]; u.fog[3] = std::max(v.fogDensity, 0.0f);
     {
-        static const std::array<float, 332> noLights{};
+        static const std::array<float, 716> noLights{};
         std::array<float, 136> gp{};
         if (u.lights[1] > 0.5f) std::copy(scene.dynamicGiBlock.begin(), scene.dynamicGiBlock.end(), gp.begin());
         if (u.lights[2] > 0.5f) std::copy(scene.probeBlock.begin(), scene.probeBlock.end(), gp.begin() + 36);

@@ -19,7 +19,7 @@ namespace aiverse::render::shaders {
 // GLSL: block / sampler names are parameters because each shader has its own slots.
 #define AIVERSE_GLSL_LIGHTS_AT(BLOCK, TEX) \
     "#ifndef AIVERSE_LIGHT_SHADOW\n#define AIVERSE_LIGHT_SHADOW(p, l, d) 1.0\n#endif\n" \
-    "layout(std140) uniform " BLOCK " { vec4 l_map; vec4 l_info; vec4 l_cloud; vec4 l_sky; vec4 l_env; vec4 l_pos[8]; vec4 l_col[8]; vec4 l_gridOrigin; vec4 l_gridSize; vec4 l_giPoint; vec4 l_giSun; vec4 l_giSky; vec4 l_spot[8]; vec4 l_interiorInfo; vec4 l_interior[48]; };\n" \
+    "layout(std140) uniform " BLOCK " { vec4 l_map; vec4 l_info; vec4 l_cloud; vec4 l_sky; vec4 l_env; vec4 l_pos[8]; vec4 l_col[8]; vec4 l_gridOrigin; vec4 l_gridSize; vec4 l_giPoint; vec4 l_giSun; vec4 l_giSky; vec4 l_spot[8]; vec4 l_interiorInfo; vec4 l_interior[48]; vec4 l_lampShape[96]; };\n" \
     "uniform highp sampler2D " TEX ";\n" \
     "#ifdef AIVERSE_MOBILE_SINGLE_COMPARE\n" \
     "bool useStaticLightGrid() { return false; }\n" \
@@ -470,18 +470,22 @@ namespace aiverse::render::shaders {
     "/* distance. [0] = centre.xyz, radius of the packed set (beyond it the light map estimate takes over); [i] = position.xyz, */\n" \
     "/* w = 24-bit integer: colour * intensity / 4 (3 x 6 bits), radius / 0.5 m (5 bits), wide spot shining down (1 bit). */\n" \
     "/* The strongest lamp decides the step (a room full of lamps keeps its shape), shade = shadow of the key light. */\n" \
+    "/* Hook 29: l_lampShape = per lamp the half sizes of its panel (distance is taken from the nearest point of it) and the room */\n" \
+    "/* its light stays in; [0] = the ramp: steps, softness, weight of the surface angle, brightness of the low steps. */\n" \
     "vec3 toonLamps(vec3 wpos, vec3 n, float shT, float shade, vec3 mapLight) {\n" \
     "    vec3 c = vec3(0.0); float strongest = 0.0, total = 0.0;\n" \
     "    int cnt = int(l_interiorInfo.w);\n" \
     "    for (int i = 1; i < 48; ++i) {\n" \
     "        if (i >= cnt) break;\n" \
-    "        vec4 lamp = l_interior[i]; vec3 d = lamp.xyz - wpos; float d2 = dot(d, d), ndl = dot(n, d);\n" \
+    "        vec4 walls = l_lampShape[i * 2 + 1]; if (any(lessThan(wpos.xz, walls.xy)) || any(greaterThan(wpos.xz, walls.zw))) continue;\n" \
+    "        vec4 lamp = l_interior[i]; vec3 d = lamp.xyz - wpos; vec2 panel = l_lampShape[i * 2].xy;\n" \
+    "        d.xz += clamp(-d.xz, -panel, panel); float d2 = dot(d, d), ndl = dot(n, d);\n" \
     "        if (ndl <= 0.0 || d2 >= 256.0) continue;\n" \
     "        float down = floor(lamp.w / 8388608.0), rest = lamp.w - down * 8388608.0;\n" \
     "        float r = floor(rest / 262144.0) * 0.5; rest = mod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = inversesqrt(max(d2, 1e-6));\n" \
-    "        a *= a * ndl * inv; if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a *= a * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l_lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        vec3 e = vec3(floor(rest / 4096.0), floor(mod(rest, 4096.0) / 64.0), mod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
     "    }\n" \
@@ -491,11 +495,11 @@ namespace aiverse::render::shaders {
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return vec3(0.0);\n" \
-    "    /* four steps with slightly soft edges; the hue comes from the sum */\n" \
-    "    float x = min(t, 1.0) * 4.0, k = ceil(x), w = 0.05;\n" \
-    "    float level = (k - 1.0 + smoothstep(0.0, w, x - (k - 1.0))) * 0.25;\n" \
+    "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
+    "    float steps = l_lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
+    "    float level = (k - 1.0 + smoothstep(0.0, l_lampShape[0].y, x - (k - 1.0))) / steps;\n" \
     "    float hue = max(max(c.r, c.g), c.b);\n" \
-    "    return hue > 1e-5 ? c / hue * (level * (0.35 + 0.95 * level)) : vec3(0.0);\n" \
+    "    return hue > 1e-5 ? c / hue * (level * mix(l_lampShape[0].w, 1.3, level)) : vec3(0.0);\n" \
     "}\n" \
     "vec3 toonLights(vec3 wpos, vec3 n, float midT, float shT, float falloff, vec3 midC, float shade) {\n" \
     "    if (useStaticLightGrid()) { vec3 Lk; vec3 Ck = keyLight(wpos, n, Lk); return Ck * toonBand(max(dot(n, Lk), 0.0), midT, shT, midC, vec3(0.0)); }\n" \
@@ -532,7 +536,7 @@ namespace aiverse::render::shaders {
 // (an expression over those parameters) before the text; raster shaders get 1.0 and no extra parameters.
 #define AIVERSE_MSL_LIGHTS AIVERSE_MSL_SOURCE( \
     "#ifndef AIVERSE_LIGHT_SHADOW\n#define AIVERSE_LIGHT_SHADOW(p, l, d) 1.0\n#define AIVERSE_LIGHT_SHADOW_PARAMS\n#endif\n" \
-    "struct LightU { float4 map; float4 info; float4 cloud; float4 sky; float4 env; float4 pos[8]; float4 col[8]; float4 gridOrigin; float4 gridSize; float4 giPoint; float4 giSun; float4 giSky; float4 spot[8]; float4 interiorInfo; float4 interior[48]; };\n" \
+    "struct LightU { float4 map; float4 info; float4 cloud; float4 sky; float4 env; float4 pos[8]; float4 col[8]; float4 gridOrigin; float4 gridSize; float4 giPoint; float4 giSun; float4 giSky; float4 spot[8]; float4 interiorInfo; float4 interior[48]; float4 lampShape[96]; };\n" \
     "static float4 gridFetch(texture2d<float> lm, int i, int width) { return lm.read(uint2(i % width, i / width)); }\n" \
     "// Baked cube shadows (StaticPointShadows.h): per texel the hit distance and the hit plane normal.\n" \
     "static int gridCubeFace(float3 v, thread float2& uv) {\n" \
@@ -952,13 +956,15 @@ namespace aiverse::render::shaders {
     "    int cnt = int(l.interiorInfo.w);\n" \
     "    for (int i = 1; i < 48; ++i) {\n" \
     "        if (i >= cnt) break;\n" \
-    "        float4 lamp = l.interior[i]; float3 d = lamp.xyz - wpos; float d2 = dot(d, d), ndl = dot(n, d);\n" \
+    "        float4 walls = l.lampShape[i * 2 + 1]; if (any(wpos.xz < walls.xy) || any(wpos.xz > walls.zw)) continue;\n" \
+    "        float4 lamp = l.interior[i]; float3 d = lamp.xyz - wpos; float2 panel = l.lampShape[i * 2].xy;\n" \
+    "        d.xz += clamp(-d.xz, -panel, panel); float d2 = dot(d, d), ndl = dot(n, d);\n" \
     "        if (ndl <= 0.0 || d2 >= 256.0) continue;\n" \
     "        float down = floor(lamp.w / 8388608.0), rest = lamp.w - down * 8388608.0;\n" \
     "        float r = floor(rest / 262144.0) * 0.5; rest = fmod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = rsqrt(max(d2, 1e-6));\n" \
-    "        a *= a * ndl * inv; if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a *= a * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l.lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        float3 e = float3(floor(rest / 4096.0), floor(fmod(rest, 4096.0) / 64.0), fmod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
     "    }\n" \
@@ -968,11 +974,11 @@ namespace aiverse::render::shaders {
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return float3(0.0);\n" \
-    "    /* four steps with slightly soft edges; the hue comes from the sum */\n" \
-    "    float x = min(t, 1.0) * 4.0, k = ceil(x), w = 0.05;\n" \
-    "    float level = (k - 1.0 + smoothstep(0.0, w, x - (k - 1.0))) * 0.25;\n" \
+    "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
+    "    float steps = l.lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
+    "    float level = (k - 1.0 + smoothstep(0.0, l.lampShape[0].y, x - (k - 1.0))) / steps;\n" \
     "    float hue = max(max(c.r, c.g), c.b);\n" \
-    "    return hue > 1e-5 ? c / hue * (level * (0.35 + 0.95 * level)) : float3(0.0);\n" \
+    "    return hue > 1e-5 ? c / hue * (level * mix(l.lampShape[0].w, 1.3, level)) : float3(0.0);\n" \
     "}\n" \
     "static float3 toonLights(constant LightU& l, texture2d<float> lm, sampler ls, float3 wpos, float3 n, float midT, float shT, float falloff, float3 midC, float shade) {\n" \
     "    if (l.gridSize.x > 0.0) { float3 Lk; float3 Ck = keyLight(l, lm, wpos, n, Lk); return Ck * toonBand(max(dot(n, Lk), 0.0), midT, shT, midC, float3(0.0)); }\n" \

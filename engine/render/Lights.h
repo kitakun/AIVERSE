@@ -71,6 +71,11 @@ struct PointLight {
     uint64_t virtualShadowLifetime=0;
     ShadowVisibilityMode shadowMode=ShadowVisibilityMode::Auto; // local VSM selection only until consumer integration
 
+    // Toon lamps only (hook 29): a horizontal panel of these half sizes (x, z) instead of a point, and the room the light stays in
+    // (min x, min z, max x, max z); an empty rectangle means no walls.
+    float panelX = 0, panelZ = 0;
+    float4 room{0, 0, 0, 0};
+
     void makeSpot(float3 direction, float coneAngleDeg, float softness = 0.6f) {
         dir = normalize(direction);
         const float half = coneAngleDeg * 0.5f * 0.0174532925f;
@@ -94,7 +99,10 @@ struct LightUniforms {
     float giPoint[4], giSun[4], giSky[4]; // RGB source multipliers; giPoint.w = indirect quality.
     float spot[8][4];            // spot direction xyz, cosOuter (< -1.5: point light)
     float interiorInfo[4];       // x interior volume count; y NEREID planar suppression (zero = legacy); w toon lamp entries in interior[]
-    float interior[kMaxInteriorVolumes * 4][4]; // per volume: centre.xyz skyVisibility, halfSize.xyz blend, portal.xyz radius, cos/sin yaw
+    float interior[kMaxInteriorVolumes * 4][4]; // toon lamps (hook 26) or per volume: centre.xyz skyVisibility, halfSize.xyz blend, portal.xyz radius, cos/sin yaw
+    // Hook 29, two entries per toon lamp: panel half sizes xz (zw unused), room min xz + max xz. Entry 0 = ramp: steps, softness of a
+    // step's edge, how much the angle of the surface counts (0: round pools by distance only), how bright the low steps are (0.35 usual).
+    float lampShape[kMaxInteriorVolumes * 8][4];
 };
 
 // What the lights cost this frame (Lighting window, benchmarks). Times are CPU (building and
@@ -163,6 +171,10 @@ public:
     // Toon materials shade the nearest lamps per pixel (hook 26): up to 47, packed into the interior volume slots, so it
     // only works while there are no interior volumes. Off by default; the light map stays the fallback for far lamps.
     void setToonLamps(bool on, int maxLamps = 47) { toonLampLimit_ = on ? std::clamp(maxLamps, 1, 47) : 0; }
+    // Hook 29: steps of the ramp (1..8), softness of their edges (0..0.5), how much the surface angle counts (0..1), brightness of the low steps (0..1).
+    void setToonRamp(float steps, float softness, float facing, float low) {
+        toonRamp_ = {std::clamp(std::round(steps), 1.0f, 8.0f), std::clamp(softness, 0.001f, 0.5f), std::clamp(facing, 0.0f, 1.0f), std::clamp(low, 0.0f, 1.0f)};
+    }
     void setUnlitTint(float3 t) { unlitTint_ = t; }  // 2D sprites have no sun: day/night is a tint
     float nightGlow() const { return nightGlow_; }
     // Cloud shadows on the sun: coverage 0..1, strength 0..1 (0 = off), drift offset in world units.
@@ -347,6 +359,8 @@ private:
     float nightGlow_ = 0;
     std::vector<InteriorVolume> interiorVolumes_;
     void packToonLamps();
+    float toonShape_[96][4]{};
+    float4 toonRamp_{4, 0.05f, 1, 0.35f};
     int toonLampLimit_ = 0, toonLampCount_ = 0;   // entries in toonLamps_, the centre included
     float toonLamps_[48][4]{};
     std::vector<std::pair<float, uint32_t>> toonOrder_;

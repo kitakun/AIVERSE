@@ -611,6 +611,10 @@ void LightSystem::packToonLamps() {
         const uint32_t bits = down << 23 | radius << 18 | channel(energy.x) << 12 | channel(energy.y) << 6 | channel(energy.z);
         float* lamp = toonLamps_[count++];
         lamp[0] = l.pos.x; lamp[1] = l.pos.y; lamp[2] = l.pos.z; lamp[3] = float(bits);
+        float* shape = toonShape_[(count - 1) * 2];
+        const bool walls = l.room.z > l.room.x && l.room.w > l.room.y;
+        shape[0] = l.panelX; shape[1] = l.panelZ; shape[2] = shape[3] = 0;
+        shape[4] = walls ? l.room.x : -1e6f; shape[5] = walls ? l.room.y : -1e6f; shape[6] = walls ? l.room.z : 1e6f; shape[7] = walls ? l.room.w : 1e6f;
     }
     toonLamps_[0][0] = centre.x; toonLamps_[0][1] = centre.y; toonLamps_[0][2] = centre.z; toonLamps_[0][3] = reach;
     toonLampCount_ = std::max(count, 2);   // 2 = "on": no lamps at all is black, not the light map ramp
@@ -855,7 +859,9 @@ gfx::TextureHandle LightSystem::prepareUniforms() {
     interior_volume::pack(interiorVolumes_,u_.interiorInfo,u_.interior);
     if(toonLampCount_>0&&interiorVolumes_.empty()){
         static_assert(sizeof toonLamps_==sizeof u_.interior);
-        std::memcpy(u_.interior,toonLamps_,sizeof toonLamps_);u_.interiorInfo[3]=float(toonLampCount_);
+        std::memcpy(u_.interior,toonLamps_,sizeof toonLamps_);
+        static_assert(sizeof toonShape_==sizeof u_.lampShape);
+        std::memcpy(u_.lampShape,toonShape_,sizeof toonShape_);std::memcpy(u_.lampShape,&toonRamp_,sizeof toonRamp_);u_.interiorInfo[3]=float(toonLampCount_);
     }
     u_.interiorInfo[1]=nereidReflectionSuppression_;
     u_.interiorInfo[2]=nereidDualReflectionReady()?secondaryMix_:0.f;

@@ -4,7 +4,7 @@
 #include "engine/render/GeometryClipmapLocalLightingShaders.h"
 #include "engine/render/Lights.h"
 namespace aiverse::render {
-static_assert(sizeof(LightUniforms)==1328,"canonical LightU ABI");
+static_assert(sizeof(LightUniforms)==2864,"canonical LightU ABI");
 struct GeometryClipmapLocalLighting {
     const gfx::Device* device=nullptr;
     uint64_t fence=0;

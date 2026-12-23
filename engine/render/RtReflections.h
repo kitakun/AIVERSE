@@ -50,9 +50,9 @@ struct RtFrameResources {
     uint32_t instanceRecords = 0, materialRecords = 0;
     uint64_t tableRevision = 0;
     // Hit lighting = the raster data of the frame: the light block of LightSystem::bind (LightUniforms,
-    // 332 floats) + its texture (static grid / light map), the dynamic GI overlay block (36 floats) + atlas.
+    // 716 floats) + its texture (static grid / light map), the dynamic GI overlay block (36 floats) + atlas.
     bool lights = false, dynamicGi = false;
-    std::array<float, 332> lightBlock{};
+    std::array<float, 716> lightBlock{};
     gfx::TextureHandle lightTexture;
     std::array<float, 36> dynamicGiBlock{};
     gfx::TextureHandle dynamicGiAtlas;
