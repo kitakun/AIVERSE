@@ -142,6 +142,9 @@ struct ActorClientExtension {
     // sides do not push the boom in, its top face still stops it. Characters collide with it as usual. Asked again whenever
     // the extension collision table changes.
     std::function<bool(uint32_t id,const world::Bounds& bounds)> cameraIgnoresBox;
+    // Hook 31: true while the local character at `pos` should be seen in first person although the project uses the shoulder
+    // camera, such as in a crawl space too low for it. Asked every frame.
+    std::function<bool(const Vec3& pos)> firstPerson;
     // Hook 16c: camera-only slabs (ceilings the collision does not have): the shoulder boom stops on their top and bottom
     // faces, characters never touch them. Called every frame with null: return a version that changes whenever the set
     // changes; the client then calls again with a vector to fill (the extension's whole set, replacing the last one).

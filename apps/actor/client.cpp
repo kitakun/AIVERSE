@@ -1795,7 +1795,10 @@ struct App {
         if(actor.life!=shoulderLife || actor.vehicle || actor.health<=0)shoulder.reset();
         shoulderLife=actor.life;
         if(shoulder.enabled && extensionCameraBoxesVersion()!=cameraBoxesSeen)refreshCameraGeometry();   // hook 16c
-        if(shoulder.enabled && !actor.vehicle && actor.health>0) {
+        bool closeView=false;   // hook 31
+        for(const auto& e:actor::actorClientExtensions())if(e.firstPerson&&extensionActive(e.name)&&e.firstPerson(actor.pos))closeView=true;
+        if(closeView)shoulder.reset();
+        if(shoulder.enabled && !closeView && !actor.vehicle && actor.health>0) {
             namespace boom=lib::gameplay::camera;
             const auto translation=Vec3{}-world::relativeTo(Vec3{},origin,32);
             const auto probe=[&](boom::V3 start,boom::V3 direction,float distance,float radius) {
