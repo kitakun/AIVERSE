@@ -682,7 +682,7 @@ struct App {
         }
     }
     // Hook 38: the curved black border (postfx lensDistortion "bounce") hangs on a loose spring: turning and moving set it off.
-    float shoulderHeight=0,shoulderAbove=0,shoulderLift=0;
+    float shoulderHeight=0,shoulderAbove=0;
     float edgeYaw=0,edgePitch=0;render::float2 edgeAt{0,0},edgeSpeed{0,0};
     void swayScreenEdge(float dt,render::float3 velocity) {
         dt=std::clamp(dt,1e-4f,.05f);
@@ -1998,14 +1998,20 @@ struct App {
             const auto standingHeight=shoulder.profile.height;
             const float stance=std::min(standingHeight,float((eye.y-actor.pos.y).toDouble()));
             shoulderHeight=shoulderHeight<=0?stance:shoulderHeight+(stance-shoulderHeight)*(1.f-std::exp(-float(std::clamp(dt,0.,.25))*12.f));   // crouching glides
-            // Hook 37: "above" lifts the camera over the head, so the character does not hide what the crosshair points at. It comes down
-            // at once under a low doorway and rises again gently.
-            const auto base=visual(world::relativeTo(actor.pos,origin,32));
-            const float room=shoulderAbove>0?probe({base.x,base.y+shoulderHeight,base.z},{0,1,0},shoulderAbove,shoulder.profile.probeRadius):0.f;
-            shoulderLift=std::min(room,shoulderLift+(room-shoulderLift)*(1.f-std::exp(-float(std::clamp(dt,0.,.25))*4.f)));
-            shoulder.profile.height=std::min(standingHeight,shoulderHeight)+shoulderLift;
+            // Hook 37: "above" puts the end of the boom over the head, so the character does not hide what the crosshair points at. The
+            // boom rises along its length, from the head to the raised camera: it passes under a doorway, and the closer the camera is
+            // pushed the lower it sits.
+            const float boomLength=shoulder.profile.distance,lift=shoulderAbove;
+            const auto rising=[&](boom::V3 start,boom::V3 direction,float distance,float radius) {
+                if(distance!=boomLength)return probe(start,direction,distance,radius);   // sideways, to the shoulder
+                const boom::V3 way=direction*distance+boom::V3{0,lift,0};
+                const float length=boom::length(way);
+                return length>1e-3f?probe(start,way*(1.f/length),length,radius)/length*distance:distance;
+            };
+            shoulder.profile.height=std::min(standingHeight,shoulderHeight);
             showLocalBody=shoulder.evaluate(visual(world::relativeTo(actor.pos,origin,32)),
-                                            look.yaw,look.pitch,float(dt),probe,cam);
+                                            look.yaw,look.pitch,float(dt),rising,cam);
+            if(showLocalBody)cam.target.y+=lift*shoulder.state.distance/boomLength;
             shoulder.profile.height=standingHeight;
         }
         localThirdPerson=showLocalBody;
