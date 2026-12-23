@@ -1011,6 +1011,7 @@ add_library(aiverse_net STATIC
     engine/net/Reliable.cpp
     engine/net/Udp.cpp
     engine/net/WebSocket.cpp
+    engine/net/OnlineHost.cpp
     engine/net/Protocol.cpp
     engine/net/Rollback.cpp
     engine/net/lockstep/Desync.cpp
@@ -1032,7 +1033,8 @@ if(AIVERSE_BUILD_TESTS AND NOT EMSCRIPTEN)
 endif()
 
 if(WIN32)
-    target_link_libraries(aiverse_net PUBLIC ws2_32 bcrypt)
+    target_link_libraries(aiverse_net PUBLIC ws2_32 bcrypt winhttp)
+    target_sources(aiverse_net PRIVATE engine/net/WinHttpSocket.cpp)   # wss://, hook 33
 elseif(EMSCRIPTEN)
     target_link_options(aiverse_net PUBLIC -lwebsocket.js)
 endif()

@@ -265,7 +265,10 @@ std::vector<std::unique_ptr<Conn>> WsListener::poll(uint64_t now) {
 }
 
 std::unique_ptr<Conn> connectWebSocket(const std::string& url) {
-    // ws://host[:port][/path]; wss needs TLS which the native client does not implement.
+    // ws://host[:port][/path]; wss needs TLS, which only Windows brings along here.
+#ifdef _WIN32
+    if (url.rfind("wss://", 0) == 0) return connectSecureWebSocket(url);
+#endif
     std::string rest = url;
     if (rest.rfind("ws://", 0) == 0) rest = rest.substr(5);
     else if (rest.find("://") != std::string::npos) return nullptr;

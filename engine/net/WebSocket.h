@@ -14,6 +14,9 @@ namespace aiverse::net {
 std::array<uint8_t, 20> sha1(const void* data, size_t n);
 std::string base64(const uint8_t* data, size_t n);
 std::string websocketAccept(const std::string& key);   // Sec-WebSocket-Accept for a client key
+#ifdef _WIN32
+std::unique_ptr<Conn> connectSecureWebSocket(const std::string& url);   // wss:// through the system (WinHttpSocket.cpp, hook 33)
+#endif
 
 #ifndef __EMSCRIPTEN__
 class TcpListener;

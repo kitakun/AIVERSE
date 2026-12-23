@@ -14,6 +14,7 @@
 #include "engine/roads/RoadView.h"
 #include "engine/net/Udp.h"
 #include "engine/net/WebSocket.h"
+#include "apps/actor/online.h"
 #ifndef __EMSCRIPTEN__
 #include "engine/net/LanDiscovery.h"
 #endif
@@ -95,6 +96,7 @@ struct App {
     std::unique_ptr<net::authority::Client> client;
 #ifndef __EMSCRIPTEN__
     net::UdpListener udp;net::WsListener ws;
+    std::optional<net::OnlineHost> online;   // hook 33: the game is listed on a web server
     // --lan (hook 8, desktop only): browse the LAN, join the first accepting host, else host and advertise. See engine/actor/ActorClientExtension.h.
     struct Lan {
         bool searching=false,advertising=false;
@@ -377,7 +379,7 @@ struct App {
                 // the server goes first: its ports must be free before the new game opens them
                 server.reset();
 #ifndef __EMSCRIPTEN__
-                std::destroy_at(&udp);std::construct_at(&udp);std::destroy_at(&ws);std::construct_at(&ws);lan.discovery.close();
+                std::destroy_at(&udp);std::construct_at(&udp);std::destroy_at(&ws);std::construct_at(&ws);lan.discovery.close();online.reset();
 #endif
                 if(!relaunch())std::fprintf(stderr,"actor client: restart could not start the game again\n");
                 platform::requestQuit();
@@ -1572,6 +1574,7 @@ struct App {
         if(listen) {
             auto admit=[&](auto connections){for(auto& conn:connections){uint8_t slot=0;for(size_t i=2;i<=map["players"].size();++i)if(!map["players"][i-1].getBool("bot",false)&&!server->occupied(uint8_t(i))){slot=uint8_t(i);break;}if(slot)server->attach(slot,std::move(conn));else conn->close();}};
             admit(udp.poll(now));admit(ws.poll(now));
+            if(online){actor::updateOnline(*online,*server,map,now);admit(online->poll(now));}
         }
 #endif
         client->updateStreaming();client->poll(now);if(server)server->poll(now);
@@ -2477,11 +2480,15 @@ int actorClientMain(int argc,char** argv) {
         app.launchDir=std::filesystem::current_path();app.seed=std::random_device{}();
         for(int i=0;i<argc;++i)app.launchArgs.push_back(i==0?std::filesystem::absolute(argv[0]).string():std::string(argv[i]));   // hook 19 restart
         size_t mapIndex=0;bool lanMode=false;
+#ifndef __EMSCRIPTEN__
+        actor::OnlineArgs online;
+#endif
         std::string graphics;   // --gfx vulkan|gl (GraphicsSettings.h; AIVERSE_GFX wins)
         std::string sessionTokenFile,project,connect;
         for(int i=1;i<argc;++i){std::string arg=argv[i];if(arg=="--project"&&i+1<argc)project=argv[++i];else if(arg=="--connect"&&i+1<argc)connect=argv[++i];else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid map index");mapIndex=std::stoull(index);}else if(arg=="--session-token-file"&&i+1<argc)sessionTokenFile=argv[++i];else if(arg=="--listen")app.listen=true;
 #ifndef __EMSCRIPTEN__
             else if(arg=="--lan")lanMode=true;
+            else if(online.read(argc,argv,i)){}
             else if(arg=="--lan-wait-ms"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>7||v.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid --lan-wait-ms");app.lan.waitMs=uint32_t(std::stoul(v));}
             else if(arg=="--port"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>5||v.find_first_not_of("0123456789")!=std::string::npos||std::stoul(v)<1||std::stoul(v)>65534)throw std::runtime_error("Invalid --port");app.lan.port=uint16_t(std::stoul(v));}
             else if(arg=="--lan-label"&&i+1<argc){app.lan.debugLabel=argv[++i];app.lan.debugLabelSet=true;}   // hidden: test the label rules by hand
@@ -2489,7 +2496,10 @@ int actorClientMain(int argc,char** argv) {
             else if(arg=="--lan"||arg=="--lan-wait-ms"||arg=="--lan-label")throw std::runtime_error("--lan is not available in the browser: join by address");
 #endif
             else if(arg=="--seed"&&i+1<argc){const std::string v=argv[++i];if(v.empty()||v.size()>18||v.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("Invalid --seed");app.seed=std::stoull(v);}
-            else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--seed N] [--connect udp://host:27100 | --listen | --lan [--lan-wait-ms N]] [--port N] [--session-token-file FILE] [--gfx vulkan|gl]");}
+            else if(arg=="--gfx"&&i+1<argc)graphics=argv[++i];else throw std::runtime_error("usage: AiverseGame --project DIR [--map-index N] [--seed N] [--connect udp://host:27100 | --listen | --lan [--lan-wait-ms N]] [--port N] [--session-token-file FILE] [--gfx vulkan|gl] [--online wss://SERVER|off] [--online-name TEXT] [--online-unlisted] [--online-no-map] (--online hosts)");}
+#ifndef __EMSCRIPTEN__
+        if(online.asked()&&connect.empty()&&!lanMode)app.listen=true;
+#endif
         if(project.empty()) {   // a packaged game: its own content; a bare engine build: the sample
             std::string manifest;
             project=platform::readContentFile("game.json",manifest)?platform::contentRoot():aiverse::platform::templatesDir(engineRoot)+"/fps_training";
@@ -2511,6 +2521,7 @@ int actorClientMain(int argc,char** argv) {
             openLocalAuthority(app);
 #ifndef __EMSCRIPTEN__
             if(app.listen&&(!app.udp.open(app.lan.port)||!app.ws.open(uint16_t(app.lan.port+1))))throw std::runtime_error("cannot open listen server");
+            if(app.listen)if(auto options=online.options(data,mapIndex))app.online.emplace(std::move(*options));
 #endif
         } else connectRemote(app,connect,sessionTokenFile);
         platform::AppConfig cfg;cfg.title="AIVERSE FPS";cfg.width=1280;cfg.height=720;

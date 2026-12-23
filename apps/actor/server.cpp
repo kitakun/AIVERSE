@@ -6,6 +6,7 @@
 #include <iterator>
 #include "engine/net/Udp.h"
 #include "engine/net/WebSocket.h"
+#include "apps/actor/online.h"
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -32,12 +33,14 @@ bool parseWorldId(const std::string& text,std::array<uint8_t,16>& out){
 int main(int argc,char** argv) {
     try {
         std::string project="examples/actor/arena",admissionFile,audience,worldDir,worldId;size_t mapIndex=0;
-        uint16_t port=27100;uint32_t ticks=0,checkpointTicks=0;uint64_t retainRevisions=65536;bool loopbackOnly=false,worldAsync=false,backgroundLoad=false;
+        uint16_t port=27100;uint32_t ticks=0,checkpointTicks=0;uint64_t retainRevisions=65536;bool loopbackOnly=false,worldAsync=false,backgroundLoad=false,printHash=false;aiverse::actor::OnlineArgs onlineArgs;
         for(int i=1;i<argc;++i) {
             std::string arg=argv[i];
             if(arg=="--project"&&i+1<argc)project=argv[++i];
             else if(arg=="--map-index"&&i+1<argc){const std::string index=argv[++i];if(index.empty()||index.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error("invalid map index");mapIndex=std::stoull(index);}   // as the client: game.json maps[N]
             else if(arg=="--loopback")loopbackOnly=true;
+            else if(arg=="--print-data-hash")printHash=true;   // of the project: a browser build is told apart by it (hook 33)
+            else if(onlineArgs.read(argc,argv,i)){}
             else if(arg=="--admission-file"&&i+1<argc)admissionFile=argv[++i];
             else if(arg=="--audience"&&i+1<argc)audience=argv[++i];
             else if(arg=="--world-async")worldAsync=true;
@@ -52,12 +55,15 @@ int main(int argc,char** argv) {
                 std::string value=argv[++i];uint32_t n=0;auto [end,err]=std::from_chars(value.data(),value.data()+value.size(),n);
                 if(err!=std::errc{}||end!=value.data()+value.size()||(arg=="--port"&&(n==0||n>=65535)))throw std::runtime_error("invalid numeric argument");
                 if(arg=="--port")port=uint16_t(n);else if(arg=="--ticks")ticks=n;else checkpointTicks=n;
-            } else throw std::runtime_error("usage: aiverse_actor_server --project DIR [--map-index N] [--port 27100] [--ticks N] [--loopback] [--admission-file FILE --audience MATCH] [--world-dir DIR --world-id 32HEX [--world-checkpoint-ticks N] [--world-retain-revisions N] [--world-async] [--world-background-load]]");
+            } else throw std::runtime_error("usage: aiverse_actor_server --project DIR [--map-index N] [--port 27100] [--ticks N] [--loopback] [--print-data-hash] [--online wss://SERVER|off] [--online-name TEXT] [--online-unlisted] [--online-no-map] [--admission-file FILE --audience MATCH] [--world-dir DIR --world-id 32HEX [--world-checkpoint-ticks N] [--world-retain-revisions N] [--world-async] [--world-background-load]]");
         }
         if(audience.size()>128)throw std::runtime_error("match audience exceeds 128 bytes");
         if(admissionFile.empty()!=audience.empty())throw std::runtime_error("admission file and match audience must be specified together");
         auto data=aiverse::actor::readProject([&](const auto& file,std::string& text){std::ifstream input(project+"/"+file);if(!input)return false;text.assign(std::istreambuf_iterator<char>(input),{});return true;},mapIndex);
+        if(printHash){std::printf("%s\n",aiverse::actor::projectDataHash(data).c_str());return 0;}
         auto rules=data.rules,map=data.map;
+        std::optional<aiverse::net::OnlineHost> online;
+        if(auto options=onlineArgs.options(data,mapIndex))online.emplace(std::move(*options));
         aiverse::net::authority::Server server(rules,map,1,aiverse::platform::makeContentReader(project));
         if(worldDir.empty()!=worldId.empty()||(worldDir.empty()&&(checkpointTicks||worldAsync||backgroundLoad)))
             throw std::runtime_error("world directory and UUID must be specified together");
@@ -132,7 +138,9 @@ int main(int argc,char** argv) {
                 uint8_t slot=0;for(size_t i=1;i<=server.simulation().players().size();++i)if(!map["players"][i-1].getBool("bot",false)&&!server.occupied(uint8_t(i))){slot=uint8_t(i);break;}
                 if(slot)server.attach(slot,std::move(conn));else conn->close();
             }};
-            admit(udp.poll(now));admit(ws.poll(now));server.poll(now);
+            admit(udp.poll(now));admit(ws.poll(now));
+            if(online){aiverse::actor::updateOnline(*online,server,map,now);admit(online->poll(now));}
+            server.poll(now);
             if(!admissionFile.empty()){
                 std::map<std::string,std::string> acceptedTokens;
                 std::vector<uint8_t> reservedSlots;
