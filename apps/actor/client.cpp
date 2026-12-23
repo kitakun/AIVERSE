@@ -28,6 +28,7 @@
 #include "engine/render/Renderer3D.h"
 #include "engine/fx/SpectraFxSceneHost.h"
 #include "engine/animation/MotionWeave.h"
+#include "engine/animation/SpringBones.h"
 #include "engine/animation/TraversalPresentation.h"
 #include "libraries/include/aiverselib/animation/AnimationCrowdSystems.h"
 #include "engine/animation/AnimationBudgetPolicy.h"
@@ -596,9 +597,11 @@ struct App {
         float scale=1,heightOffset=0;
         int weaponBone=-1;
         WeaponSocket socket;
+        std::vector<motionweave::SpringBoneChain> springs;   // hook 25
     };
     std::map<std::string,CharacterLook> characterLooks;
     std::map<uint8_t,std::map<std::string,float>> characterSmoothed;   // eased graph parameters per slot
+    std::map<uint8_t,std::vector<motionweave::SpringBoneState>> characterSprings;   // hook 25, one per chain of the look
     std::map<uint8_t,std::string> characterLookOf;                     // look each presentation entity was built with
     std::string characterLookName(uint8_t slot) const {
         for(const auto& e:actor::actorClientExtensions())if(e.characterLook&&extensionActive(e.name))
@@ -637,6 +640,8 @@ struct App {
                 readWeaponSocket(socket,look.socket);
                 look.socket.scale=float(socket["scale"].toDouble(look.socket.scale));
                 look.weaponBone=model->findNode(socket.getStr("bone","hand.R"));
+                look.springs.clear();
+                for(const auto& spring:def["springs"].items())look.springs.push_back(motionweave::compileSpringBones(*model,spring));
                 look.graph=render::AnimationGraph::compile(*model,def["animationGraph"]);
             } catch(const std::exception& error) {
                 std::fprintf(stderr,"actor client: look %s: %s (box fallback)\n",name.c_str(),error.what());
@@ -891,6 +896,9 @@ struct App {
         renderer.init(device);renderer.setShadowQuality(render::ShadowQuality::Low);
         renderer.lights.setQuality(render::LightSystem::defaultQualityFor(device,platform::isTouchDevice()));
         renderer.lights.setMapMinExtent(128.0f);   // lamps down a corridor stay lit, not only those near the close shoulder camera   // per-pixel lamps on desktop GPUs (AIVERSE_LIGHTS overrides)
+        // Hook 26: toon materials shade the nearest lamps per pixel, with the directional shadow map as the lamps' shadow.
+        if(rules["actor"]["visual"].getBool("toonLamps",false))
+            renderer.lights.setToonLamps(true,render::Renderer3D::mobileGlslBackend(device)?24:47);
         if(!fxScene.init(device,
              [this](const std::string& p,std::string& out) {
                  return platform::readContentFile(projectRoot+"/"+p,out);
@@ -1235,7 +1243,7 @@ struct App {
             if(!body && !characterModel)continue;
             if(auto built=characterEntities.find(remote.slot);built!=characterEntities.end()&&characterLookOf[remote.slot]!=lookName) {
                 characterPresentation.destroy(built->second);   // the look finished loading or changed
-                characterEntities.erase(built);
+                characterEntities.erase(built);characterSprings.erase(remote.slot);
             }
             characterLookOf[remote.slot]=lookName;
             const auto& montages=body?body->montages:characterMontages;
@@ -1374,7 +1382,7 @@ struct App {
             if(!presentSlots.contains(it->first)) {
                 characterPresentation.destroy(it->second);
                 characterLives.erase(it->first);
-                characterActions.erase(it->first);characterSmoothed.erase(it->first);characterPose.erase(it->first);characterLookOf.erase(it->first);
+                characterActions.erase(it->first);characterSmoothed.erase(it->first);characterSprings.erase(it->first);characterPose.erase(it->first);characterLookOf.erase(it->first);
                 it=characterEntities.erase(it);
             } else ++it;
         }
@@ -1935,7 +1943,7 @@ struct App {
                 if(found!=characterEntities.end()) {
                     render::ModelDraw draw;
                     draw.model=drawn;
-                    if(body)draw.outline={0.02f,0.02f,0.03f,0.02f};
+                    if(body)draw.outline={0.004f,0.004f,0.012f,0.011f};
                     // Snapshot owns material/node overrides for the entire
                     // ordered submit; characterModel owns the GPU resources.
                     if(!body && characterAppearance) {
@@ -1993,9 +2001,13 @@ struct App {
                             animated=true;
                         }
                     } else {
-                        const auto* posed=characterPresentation.tryGetConst<
+                        auto* posed=characterPresentation.tryGet<
                             motionweave::AnimationPoseComponent>(found->second);
                         if(posed && posed->valid) {
+                            if(body&&!body->springs.empty()) {   // hook 25
+                                auto& springs=characterSprings[remote.slot];springs.resize(body->springs.size());
+                                for(size_t s=0;s<springs.size();++s)motionweave::updateSpringBones(body->springs[s],springs[s],draw.world,posed->matrices,float(dt));
+                            }
                             draw.nodeWorld=&posed->matrices;
                             draw.pose=&posed->local;
                             submitCharacter(draw);
@@ -2120,6 +2132,20 @@ struct App {
                 }
                 return false;
             };
+            dc.ownBodyShown=showLocalBody;
+            dc.boneAt=[&](uint8_t slot,const char* bone,Vec3& at){
+                Vec3 feet;float yaw=0;const auto* body=characterLook(slot);const auto found=characterEntities.find(slot);
+                if(!body||found==characterEntities.end()||!dc.characterAt(slot,feet,yaw))return false;
+                const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
+                const int node=body->model->findNode(bone);
+                if(!posed||!posed->valid||node<0||size_t(node)>=posed->matrices.size())return false;
+                if(slot==actor.slot)yaw=look.yaw*6.28318530718f;   // as the body is drawn
+                const auto p=(render::mat4::translate({0,body->heightOffset,0})*render::mat4::rotateY(yaw)*render::mat4::scale({body->scale,body->scale,body->scale})
+                    *posed->matrices[size_t(node)]).transformPoint({0,0,0});
+                const auto fixed=[](float v){return fromQ16(int64_t(std::lround(double(v)*65536)));};
+                at=feet+Vec3{fixed(p.x),fixed(p.y),fixed(p.z)};
+                return true;
+            };
             dc.placeModel=[&](const actor::ClientModelPlacement& placement){
                 const render::Model* model=extensionModel(device,placement.path);
                 if(!model)return;
@@ -2127,7 +2153,7 @@ struct App {
                 packet.id=++extensionModelId;packet.generation=1;
                 packet.draw.model=model;
                 packet.draw.world=render::mat4::trs(visual(world::relativeTo(placement.position,origin,32)),placement.rotation,placement.scale);
-                packet.draw.outline=placement.outline;
+                packet.draw.outline=placement.outline;packet.draw.tint=placement.tint;
                 worldPackets.add(std::move(packet));
             };
             dc.placeLight=[&](const actor::ClientLight& light){

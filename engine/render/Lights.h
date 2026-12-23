@@ -93,7 +93,7 @@ struct LightUniforms {
     float gridOrigin[4], gridSize[4]; // static point-light atlas, zero size disables
     float giPoint[4], giSun[4], giSky[4]; // RGB source multipliers; giPoint.w = indirect quality.
     float spot[8][4];            // spot direction xyz, cosOuter (< -1.5: point light)
-    float interiorInfo[4];       // x interior volume count; y NEREID planar suppression (zero = legacy)
+    float interiorInfo[4];       // x interior volume count; y NEREID planar suppression (zero = legacy); w toon lamp entries in interior[]
     float interior[kMaxInteriorVolumes * 4][4]; // per volume: centre.xyz skyVisibility, halfSize.xyz blend, portal.xyz radius, cos/sin yaw
 };
 
@@ -160,6 +160,9 @@ public:
         interiorVolumes_ = volumes; return true;
     }
     const std::vector<InteriorVolume>& interiorVolumes() const { return interiorVolumes_; }
+    // Toon materials shade the nearest lamps per pixel (hook 26): up to 47, packed into the interior volume slots, so it
+    // only works while there are no interior volumes. Off by default; the light map stays the fallback for far lamps.
+    void setToonLamps(bool on, int maxLamps = 47) { toonLampLimit_ = on ? std::clamp(maxLamps, 1, 47) : 0; }
     void setUnlitTint(float3 t) { unlitTint_ = t; }  // 2D sprites have no sun: day/night is a tint
     float nightGlow() const { return nightGlow_; }
     // Cloud shadows on the sun: coverage 0..1, strength 0..1 (0 = off), drift offset in world units.
@@ -343,6 +346,11 @@ private:
     LightStats stats_;
     float nightGlow_ = 0;
     std::vector<InteriorVolume> interiorVolumes_;
+    void packToonLamps();
+    int toonLampLimit_ = 0, toonLampCount_ = 0;   // entries in toonLamps_, the centre included
+    float toonLamps_[48][4]{};
+    std::vector<std::pair<float, uint32_t>> toonOrder_;
+    float3 camForward_{0, 0, 1};
     float3 unlitTint_{1, 1, 1};
     uint32_t mapFrame_ = 0;
     bool mapReady_ = false, mapHasLights_ = false;

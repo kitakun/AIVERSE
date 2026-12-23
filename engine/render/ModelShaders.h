@@ -181,7 +181,13 @@ void main() {
     vec4 wp = I.model * p;
     v_nrm = cof * n * sgn;
 #if defined(OUTLINE) && !defined(SELECTION_MASK)
-    wp.xyz += normalize(v_nrm) * I.draw.z;
+    if (a_tan.w == 0.0) {
+        // Smoothed outline normal (hook 26, ModelGltf outlineNormals): one closed shell across hard edges. The line keeps
+        // about the same width on screen, and the shell sits a little behind the surface so inner creases stay clean.
+        vec3 away = wp.xyz - u_camPos.xyz; float metres = length(away);
+        float width = I.draw.z * clamp(metres / 4.5, 0.3, 4.0);
+        wp.xyz += normalize(cof * t * sgn) * width + away * (width * 0.6 / max(metres, 1e-3));
+    } else wp.xyz += normalize(v_nrm) * I.draw.z;
 #endif
     v_wpos = wp.xyz;
     v_tan = vec4(mat3(I.model) * t, a_tan.w);
@@ -863,7 +869,7 @@ void main() {
         float toonFall = floor(m_light.w) / 1000.0, toonShadow = fract(m_light.w) / 0.999;
         vec3 sunBand = toonBand(ndl * sh, m_uv1.z, m_uv1.w, m_light.rgb, vec3(toonShadow));
         vec3 flatAmb = (sky + ground) * 0.5;   // one ambient level (sky / ground carry the interior visibility already)
-        col = base.rgb * (sun * sunBand + toonLights(v_wpos, n, m_uv1.z, m_uv1.w, toonFall, m_light.rgb) + flatAmb * ao);
+        col = base.rgb * (sun * sunBand + toonLights(v_wpos, n, m_uv1.z, m_uv1.w, toonFall, m_light.rgb, mix(0.3, 1.0, sh)) + flatAmb * ao);
     }
     } // lit material
 #endif
@@ -1080,7 +1086,13 @@ vertex VOut vs_main(VERTEX_ARGS) {
     o.opos = d.p.xyz;
     o.nrm = cof * d.n * sgn;
 #if defined(OUTLINE) && !defined(SELECTION_MASK)
-    wp.xyz += normalize(o.nrm) * I.draw.z;
+    if (in.tan.w == 0.0) {
+        // Smoothed outline normal (hook 26, ModelGltf outlineNormals): one closed shell across hard edges. The line keeps
+        // about the same width on screen, and the shell sits a little behind the surface so inner creases stay clean.
+        float3 away = wp.xyz - f.camPos.xyz; float metres = length(away);
+        float width = I.draw.z * clamp(metres / 4.5, 0.3, 4.0);
+        wp.xyz += normalize(cof * d.t * sgn) * width + away * (width * 0.6 / max(metres, 1e-3));
+    } else wp.xyz += normalize(o.nrm) * I.draw.z;
 #endif
     o.wpos = wp.xyz;
     o.tan = float4((I.model * float4(d.t, 0.0)).xyz, in.tan.w);
@@ -1895,7 +1907,7 @@ inline const char* kModelMSLPart2 =
         float toonFall = floor(m.light.w) / 1000.0, toonShadow = fract(m.light.w) / 0.999;
         float3 sunBand = toonBand(ndl * sh, m.uv1.z, m.uv1.w, m.light.rgb, float3(toonShadow));
         float3 flatAmb = (sky + ground) * 0.5;
-        col = base.rgb * (sun * sunBand + toonLights(lu, tex9, s9, in.wpos, n, m.uv1.z, m.uv1.w, toonFall, m.light.rgb) + flatAmb * ao);
+        col = base.rgb * (sun * sunBand + toonLights(lu, tex9, s9, in.wpos, n, m.uv1.z, m.uv1.w, toonFall, m.light.rgb, mix(0.3f, 1.0f, sh)) + flatAmb * ao);
     }
     } // lit material
 #endif

@@ -21,6 +21,7 @@
 #include "../data/Json.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -747,6 +748,7 @@ private:
                     fail("mesh '" + md.name + "': invalid LOD mesh or pixel threshold");
                 previousPixels = lod.maxPixels; md.lods.push_back(lod);
             }
+            outlineNormals(md);
             model_->meshes.push_back(std::move(md));
         }
         // Compile an immutable semantic morph mapping per source -> LOD
@@ -808,6 +810,44 @@ private:
             if (n.mesh >= 0 && !nodeWeights_.count(int(i))) {
                 const auto& w = model_->meshes[size_t(n.mesh)].weights;
                 for (size_t k = 0; k < std::min<size_t>(w.size(), kMaxMorphTargets); ++k) n.weights[k] = w[k];
+            }
+        }
+    }
+
+    // Toon meshes without normal maps (hook 26): the tangent holds the outline direction, the angle-weighted normal averaged
+    // over every vertex at the same position, marked by w = 0. Hard edges then keep one closed ink shell.
+    void outlineNormals(const MeshDef& md) {
+        Model& m = *model_;
+        std::map<std::array<int64_t, 3>, float3> sums;
+        const auto key = [](float3 p) { return std::array<int64_t, 3>{std::llround(double(p.x) * 1e5), std::llround(double(p.y) * 1e5), std::llround(double(p.z) * 1e5)}; };
+        const auto toon = [&](const Primitive& p) {
+            const Material& mat = m.materials[size_t(p.material)];
+            return mat.shading == ShadingModel::Toon && mat.normalTex < 0;
+        };
+        for (const Primitive& p : md.primitives) {
+            if (!toon(p)) continue;
+            for (uint32_t i = p.firstIndex; i + 2 < p.firstIndex + p.indexCount; i += 3)
+                for (int k = 0; k < 3; ++k) {
+                    const ModelVertex& v = m.vertices[m.indices[i + uint32_t(k)]];
+                    const float3 a = m.vertices[m.indices[i + uint32_t((k + 1) % 3)]].pos - v.pos, b = m.vertices[m.indices[i + uint32_t((k + 2) % 3)]].pos - v.pos;
+                    const float la = length(a), lb = length(b);
+                    if (la < 1e-9f || lb < 1e-9f) continue;
+                    const float angle = std::acos(std::clamp(dot(a, b) / (la * lb), -1.0f, 1.0f));
+                    float3 face = cross(a, b); const float area = length(face);
+                    if (area < 1e-14f) continue;
+                    face = face * (1.0f / area);
+                    if (dot(face, v.nrm) < 0) face = face * -1.0f;
+                    float3& sum = sums[key(v.pos)]; sum = sum + face * angle;
+                }
+        }
+        for (const Primitive& p : md.primitives) {
+            if (!toon(p)) continue;
+            for (uint32_t i = p.firstVertex; i < p.firstVertex + p.vertexCount; ++i) {
+                ModelVertex& v = m.vertices[i];
+                const auto found = sums.find(key(v.pos));
+                float3 dir = found == sums.end() ? v.nrm : found->second;
+                dir = length(dir) > 0.05f ? normalize(dir) : v.nrm;   // two sheets back to back cancel out
+                v.tangent = {dir.x, dir.y, dir.z, 0};
             }
         }
     }

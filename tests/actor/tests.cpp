@@ -779,6 +779,7 @@ static void streamedPersistenceContent(){
 #include "extensions.inc"
 #include "lan.inc"
 #include "locomotion.inc"
+#include "spring_bones.inc"
 int main(int argc,char** argv) {
     try {
         if(argc==2&&std::string(argv[1])=="--locomotion-only"){
@@ -789,6 +790,6 @@ int main(int argc,char** argv) {
             durableAuthorityRestart();durableAuthorityRestart(true);streamedPersistenceContent();
             std::puts("Authority world persistence fixtures passed");return 0;
         }
-        std::string root=argc>1?argv[1]:"examples/actor/arena";auto rules=Json::parseFile(root+"/rules.json"),map=Json::parseFile(root+"/map.json");audioBank(root+"/../../../engine/assets/actor_audio.json");testSpatialQueries();cameraControls();locomotionModes();latestChannel();chunks();parallelMotorParityFixture(rules,map);cowSnapshotsFps(rules,map);incrementalRollbackFps(rules,map);reloadTimeline(rules,map);damageScoring(rules,map);simultaneousHitscanRollback(rules,map);dynamicObjectEntities(rules,map);deterministic(rules,map);combat(rules,map);weapons(rules,map);systems();projectilePrograms();projectileProgramStage();projectileSpawns();projectileRoundReset();ordinaryProjectiles();projectileBranches();melee();lastStanding();gear();typedVehicles(root);vehicleContactsAndSurfaces(root);raceMode();buildings();rotatedColliders();houseBots();houseNavigation();upstairsBot();actorExtensions();lanSelection();network(rules,map);durableAuthorityRestart();durableAuthorityRestart(true);streamedPersistenceContent();auto br=root+"/../last-standing";stress(Json::parseFile(br+"/rules.json"),Json::parseFile(br+"/map.json"));std::puts("FPS spatial, motor, combat, save/rollback and authority tests passed");}
+        std::string root=argc>1?argv[1]:"examples/actor/arena";auto rules=Json::parseFile(root+"/rules.json"),map=Json::parseFile(root+"/map.json");audioBank(root+"/../../../engine/assets/actor_audio.json");testSpatialQueries();cameraControls();springBones();locomotionModes();latestChannel();chunks();parallelMotorParityFixture(rules,map);cowSnapshotsFps(rules,map);incrementalRollbackFps(rules,map);reloadTimeline(rules,map);damageScoring(rules,map);simultaneousHitscanRollback(rules,map);dynamicObjectEntities(rules,map);deterministic(rules,map);combat(rules,map);weapons(rules,map);systems();projectilePrograms();projectileProgramStage();projectileSpawns();projectileRoundReset();ordinaryProjectiles();projectileBranches();melee();lastStanding();gear();typedVehicles(root);vehicleContactsAndSurfaces(root);raceMode();buildings();rotatedColliders();houseBots();houseNavigation();upstairsBot();actorExtensions();lanSelection();network(rules,map);durableAuthorityRestart();durableAuthorityRestart(true);streamedPersistenceContent();auto br=root+"/../last-standing";stress(Json::parseFile(br+"/rules.json"),Json::parseFile(br+"/map.json"));std::puts("FPS spatial, motor, combat, save/rollback and authority tests passed");}
     catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

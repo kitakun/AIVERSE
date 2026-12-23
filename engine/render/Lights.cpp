@@ -368,6 +368,7 @@ void LightSystem::begin(const Camera& cam, float aspect) {
         const mat4 v = cam.view();   // rows 0/1 of the view matrix: camera right / up in world space
         camRight_ = {v.at(0, 0), v.at(0, 1), v.at(0, 2)};
         camUp_ = {v.at(1, 0), v.at(1, 1), v.at(1, 2)};
+        camForward_ = normalize(cam.target - cam.eye());
     }
     // Cover the ground the camera sees (same idea as the shadow frustum fit).
     const float w = 1000.0f, h = w / std::max(aspect, 0.1f);
@@ -583,6 +584,39 @@ void LightSystem::pickPixelLights() {
     u_.info[0] = float(n);
 }
 
+// The nearest lamps for the toon shader (LightShaders.h toonLamps has the layout), measured from a point ahead of the
+// view target. Lamps at almost the same place (doubled fixtures) count once, as the stronger one.
+void LightSystem::packToonLamps() {
+    toonLampCount_ = 0;
+    if (toonLampLimit_ <= 0 || quality_ == LightQuality::Off || !interiorVolumes_.empty()) return;
+    const float3 centre = focus_ + float3{camForward_.x, 0, camForward_.z} * 8.0f;
+    toonOrder_.clear();
+    for (uint32_t i = 0; i < lights_.size(); ++i) toonOrder_.push_back({length(lights_[i].pos - centre), i});
+    std::sort(toonOrder_.begin(), toonOrder_.end());
+    float reach = 1e6f;
+    int count = 1;
+    for (const auto& [distance, index] : toonOrder_) {
+        const PointLight& l = lights_[index];
+        const float3 energy = l.color * l.intensity;
+        const float strength = std::max({energy.x, energy.y, energy.z});
+        if (strength <= 0) continue;
+        int slot = -1;
+        for (int k = 1; k < count && slot < 0; ++k)
+            if (length(float3{toonLamps_[k][0], toonLamps_[k][1], toonLamps_[k][2]} - l.pos) < 0.5f) slot = k;
+        if (slot >= 0) continue;
+        if (count > toonLampLimit_) { reach = distance; break; }
+        const auto channel = [](float v) { return uint32_t(std::lround(std::clamp(v / 4.0f, 0.0f, 1.0f) * 63.0f)); };
+        const uint32_t radius = uint32_t(std::clamp(std::lround(l.radius * 2.0f), 1l, 31l));
+        const uint32_t down = l.spot() && l.dir.y < -0.9f ? 1u : 0u;
+        const uint32_t bits = down << 23 | radius << 18 | channel(energy.x) << 12 | channel(energy.y) << 6 | channel(energy.z);
+        float* lamp = toonLamps_[count++];
+        lamp[0] = l.pos.x; lamp[1] = l.pos.y; lamp[2] = l.pos.z; lamp[3] = float(bits);
+    }
+    toonLamps_[0][0] = centre.x; toonLamps_[0][1] = centre.y; toonLamps_[0][2] = centre.z; toonLamps_[0][3] = reach;
+    toonLampCount_ = std::max(count, 2);   // 2 = "on": no lamps at all is black, not the light map ramp
+    if (count == 1) { toonLamps_[1][0] = centre.x; toonLamps_[1][1] = centre.y; toonLamps_[1][2] = centre.z; toonLamps_[1][3] = float(1u << 18); }
+}
+
 void LightSystem::renderMap() {
     const auto t0 = std::chrono::steady_clock::now();
     stats_ = LightStats{};
@@ -595,6 +629,7 @@ void LightSystem::renderMap() {
     if(localVsmMap_&&(!dev_||localVsmMap_->binding.frameFence!=dev_->gpuSubmissionFence()||
        quality_!=LightQuality::High))clearLocalVsmLightMap();
     pickPixelLights();
+    packToonLamps();
     stats_.lights = int(lights_.size());
     stats_.perPixel = int(u_.info[0]);
     if (quality_ == LightQuality::Off || !map_.valid() || !pipe_.valid()) { mapReady_ = false; return; }
@@ -818,6 +853,10 @@ gfx::TextureHandle LightSystem::prepareUniforms() {
     std::memcpy(u_.gridOrigin,grid?&gridOrigin_:&zero,sizeof(float4));
     std::memcpy(u_.gridSize,grid?&gridSize_:&zero,sizeof(float4));
     interior_volume::pack(interiorVolumes_,u_.interiorInfo,u_.interior);
+    if(toonLampCount_>0&&interiorVolumes_.empty()){
+        static_assert(sizeof toonLamps_==sizeof u_.interior);
+        std::memcpy(u_.interior,toonLamps_,sizeof toonLamps_);u_.interiorInfo[3]=float(toonLampCount_);
+    }
     u_.interiorInfo[1]=nereidReflectionSuppression_;
     u_.interiorInfo[2]=nereidDualReflectionReady()?secondaryMix_:0.f;
     return grid ? staticGrid_ : useMap ? map_ : black_;

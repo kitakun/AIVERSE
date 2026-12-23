@@ -41,6 +41,7 @@ struct ClientModelPlacement {
     Vec3 position{};
     render::quat rotation{};
     render::float3 scale{1,1,1};
+    render::float4 tint{1,1,1,1};      // hook 25: multiplies the model's colours (linear; above 1 brightens dark paint), a = opacity
     render::float4 outline{0,0,0,0};   // hook 15: ink outline, rgb (linear) + width in world units; w = 0: none
 };
 // A light for this frame (hook 11). A spot has coneDegrees > 0 and shines along `direction`.
@@ -62,6 +63,10 @@ struct ClientDrawContext {
     std::function<void(const ClientLight&)> placeLight;
     // Hook 21: where a character is drawn this frame (feet, yaw in radians); false when it is not in the snapshot or dead.
     std::function<bool(uint8_t slot,Vec3& feet,float& yaw)> characterAt;
+    // Hook 25: where a bone of a drawn character is this frame (its animated pose); false without a look, a pose or the bone.
+    std::function<bool(uint8_t slot,const char* bone,Vec3& at)> boneAt;
+    // Hook 25: false while the camera is too close to show the local player's own body (or in first person).
+    bool ownBodyShown=true;
     // Hook 15c: the frame's scene lighting (fog, sun, sky / ground ambient), staged before the frame renders; an extension
     // may change it every frame (e.g. no fog in space). Null in hosts without a renderer. Include engine/render/Renderer3D.h.
     render::Lighting* lighting=nullptr;

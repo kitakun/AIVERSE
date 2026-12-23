@@ -363,7 +363,8 @@ gfx::PipelineHandle Renderer3D::modelPipeline(const ModelItem& it, int phase, bo
     const bool normalMap = phase != 0 && !outline && it.mat->normalTex >= 0 && matQuality_ != MaterialQuality::Low;
     const bool blend = (outline && !maskPass) || (!outline && !shadow && !depthAfter &&
         (alphaBlended(it.mat->alpha) || it.tint.w < 0.99f || transparentItem(it.flags)));
-    const bool twoSided = !outline && it.mat->doubleSided;
+    // Toon sheets cast from their front only (hook 26): a room's one-sided ceiling must not shade the room under it.
+    const bool twoSided = !outline && it.mat->doubleSided && !(shadow && it.mat->shading == ShadingModel::Toon);
     const bool giPhase = phase == 1 || phase == 2;
     const bool surfaceCapture=lumaSurfaceCapture_ && giPhase;
     // Surface G-buffer MRT permutation: only inside Renderer3D's split opaque model pass.
