@@ -625,7 +625,7 @@ struct App {
         }
     }
     // Hook 38: the curved black border (postfx lensDistortion "bounce") hangs on a loose spring: turning and moving set it off.
-    float shoulderHeight=0;
+    float shoulderHeight=0,shoulderAbove=0,shoulderLift=0;
     float edgeYaw=0,edgePitch=0;render::float2 edgeAt{0,0},edgeSpeed{0,0};
     void swayScreenEdge(float dt,render::float3 velocity) {
         dt=std::clamp(dt,1e-4f,.05f);
@@ -998,6 +998,7 @@ struct App {
         look.settings=render::cameraLookFrom(cameraBlock("firstPerson"));
         chase=render::cameraChaseFrom(cameraBlock("chase"));
         shoulder=render::CameraShoulder::from(cameraBlock("shoulder"));
+        shoulderAbove=std::clamp(float(cameraBlock("shoulder")["above"].toDouble(0)),0.f,5.f);
         if(render::Renderer3D::mobileGlslBackend(device)) {
             // GLES / WebGL, as apps/client/GameClient.cpp: this host never sets a static light grid, and Edge on D3D11 needed
             // 60 s for each lit program with its code inside, 10 s without, 1.3 s with the one-tap sun shadow as well.
@@ -1013,7 +1014,7 @@ struct App {
         if(rules["actor"]["visual"].getBool("toonLamps",false))
             renderer.lights.setToonLamps(true,render::Renderer3D::mobileGlslBackend(device)?24:47);
         if(const auto& ramp=rules["actor"]["visual"]["toonRamp"];ramp.isObject())   // hook 29
-            renderer.lights.setToonRamp(float(ramp["steps"].toDouble(4)),float(ramp["softness"].toDouble(0.05)),float(ramp["facing"].toDouble(1)),float(ramp["low"].toDouble(0.35)));
+            renderer.lights.setToonRamp(float(ramp["steps"].toDouble(4)),float(ramp["softness"].toDouble(0.05)),float(ramp["facing"].toDouble(1)),float(ramp["steps"].toDouble(4)<0.5?ramp["bright"].toDouble(1):ramp["low"].toDouble(0.35)));
         // Hook 34: the lamps' own shadows, and the project's screen effects (game.json "postfx", docs/prisma.md); the UI stays outside.
         if(const auto& shadows=rules["actor"]["visual"]["lampShadows"];shadows.isObject()) {
             const bool weak=render::Renderer3D::mobileGlslBackend(device);
@@ -1920,7 +1921,12 @@ struct App {
             const auto standingHeight=shoulder.profile.height;
             const float stance=std::min(standingHeight,float((eye.y-actor.pos.y).toDouble()));
             shoulderHeight=shoulderHeight<=0?stance:shoulderHeight+(stance-shoulderHeight)*(1.f-std::exp(-float(std::clamp(dt,0.,.25))*12.f));   // crouching glides
-            shoulder.profile.height=std::min(standingHeight,shoulderHeight);
+            // Hook 37: "above" lifts the camera over the head, so the character does not hide what the crosshair points at. It comes down
+            // at once under a low doorway and rises again gently.
+            const auto base=visual(world::relativeTo(actor.pos,origin,32));
+            const float room=shoulderAbove>0?probe({base.x,base.y+shoulderHeight,base.z},{0,1,0},shoulderAbove,shoulder.profile.probeRadius):0.f;
+            shoulderLift=std::min(room,shoulderLift+(room-shoulderLift)*(1.f-std::exp(-float(std::clamp(dt,0.,.25))*4.f)));
+            shoulder.profile.height=std::min(standingHeight,shoulderHeight)+shoulderLift;
             showLocalBody=shoulder.evaluate(visual(world::relativeTo(actor.pos,origin,32)),
                                             look.yaw,look.pitch,float(dt),probe,cam);
             shoulder.profile.height=standingHeight;

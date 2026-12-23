@@ -476,7 +476,7 @@ namespace aiverse::render::shaders {
     "/* Hook 34: steps = 0 is the Unity cel rule (white over midT, midC over shT, else black, per N.L * distance falloff). A lamp */\n" \
     "/* with a shadow tile (l_lampShape[i].z = tile + 1, w = strength) is seen through its own downward map, 2 x 2 tiles in the sun */\n" \
     "/* shadow texture; [1] = tangent of the half angle, near, far, light left in the shadow. The strongest lamp of a pixel decides: */\n" \
-    "/* a pixel is in the shadow or it is not. */\n" \
+    "/* a pixel is in the shadow or it is not. With steps = 0, [0].w is the brightness of full light. */\n" \
     "float lampSeen(vec4 lamp, vec3 from) {\n" \
     "    vec4 view = l_lampShape[1]; float h = -from.y; if (lamp.z < 0.5 || h <= view.y * 1.05) return 1.0;\n" \
     "    vec2 uv = vec2(-from.x, from.z) / (h * view.x); if (max(abs(uv.x), abs(uv.y)) > 0.985) return 1.0;\n" \
@@ -497,7 +497,7 @@ namespace aiverse::render::shaders {
     "        float r = floor(rest / 262144.0) * 0.5; rest = mod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = inversesqrt(max(d2, 1e-6));\n" \
-    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l_lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l_lampShape[0].z); if (down > 0.5) a *= cel ? smoothstep(0.34, 0.44, d.y * inv) : smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        vec3 e = vec3(floor(rest / 4096.0), floor(mod(rest, 4096.0) / 64.0), mod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
     "        if (m > weight) { weight = m; seen = float(i); lit = lamp.xyz; }\n" \
@@ -510,7 +510,7 @@ namespace aiverse::render::shaders {
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return vec3(0.0);\n" \
-    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, vec3(1.0), smoothstep(midT, midT + l_lampShape[0].y, t)) * (smoothstep(shT, shT + l_lampShape[0].y, t) * dark);\n" \
+    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, vec3(1.0), smoothstep(midT, midT + l_lampShape[0].y, t)) * (smoothstep(shT, shT + l_lampShape[0].y, t) * dark * l_lampShape[0].w);\n" \
     "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
     "    float steps = l_lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
     "    float level = (k - 1.0 + smoothstep(0.0, l_lampShape[0].y, x - (k - 1.0))) / steps;\n" \
@@ -980,7 +980,7 @@ namespace aiverse::render::shaders {
     "        float r = floor(rest / 262144.0) * 0.5; rest = fmod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
     "        float inv = rsqrt(max(d2, 1e-6));\n" \
-    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l.lampShape[0].z); if (down > 0.5) a *= smoothstep(0.2, 0.45, d.y * inv);\n" \
+    "        a = (cel ? sqrt(a) : a * a) * mix(smoothstep(0.0, 0.12, ndl * inv), ndl * inv, l.lampShape[0].z); if (down > 0.5) a *= cel ? smoothstep(0.34, 0.44, d.y * inv) : smoothstep(0.2, 0.45, d.y * inv);\n" \
     "        float3 e = float3(floor(rest / 4096.0), floor(fmod(rest, 4096.0) / 64.0), fmod(rest, 64.0)) * (4.0 / 63.0) * a;\n" \
     "        float m = max(max(e.r, e.g), e.b); c += e; strongest = max(strongest, m); total += m;\n" \
     "    }\n" \
@@ -990,7 +990,7 @@ namespace aiverse::render::shaders {
     "    if (away > 0.0) { t = mix(t, min(farLight * 0.35, 0.75), away); c = mix(c, mapLight, away); }\n" \
     "    t *= shade;\n" \
     "    if (t <= shT) return float3(0.0);\n" \
-    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, float3(1.0), smoothstep(midT, midT + l.lampShape[0].y, t)) * smoothstep(shT, shT + l.lampShape[0].y, t);\n" \
+    "    if (cel) return c / max(max(max(c.r, c.g), c.b), 1e-5) * mix(midC, float3(1.0), smoothstep(midT, midT + l.lampShape[0].y, t)) * (smoothstep(shT, shT + l.lampShape[0].y, t) * l.lampShape[0].w);\n" \
     "    /* steps with slightly soft edges; the hue comes from the sum */\n" \
     "    float steps = l.lampShape[0].x, x = min(t, 1.0) * steps, k = ceil(x);\n" \
     "    float level = (k - 1.0 + smoothstep(0.0, l.lampShape[0].y, x - (k - 1.0))) / steps;\n" \
