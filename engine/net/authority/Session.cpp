@@ -61,7 +61,7 @@ bool decodeSnapshot(const Bytes& b,Snapshot& out) {
         TraversalPose pose{};
         a(slot,pose);
         if(!a.ok() || slot<=previous || slot==v.localSlot ||
-           (pose!=TraversalPose::WallRun && pose!=TraversalPose::Grapple))return false;
+           pose==TraversalPose::None || pose>TraversalPose::Dash)return false;
         while(visible!=v.characters.end() && visible->slot<slot)++visible;
         if(visible==v.characters.end() || visible->slot!=slot || visible->health<=0)return false;
         v.traversal[slot]=pose;
@@ -455,6 +455,9 @@ void Client::poll(uint64_t now) {
          }
          if(a.ok()&&type==Message::SnapshotDelta&&data.size()>=9&&data.size()<=131072){auto records=delta_.decode(std::string_view(data).substr(9));ok=records&&recordsSnapshot(*records,s);}
          else ok=decodeSnapshot(packet,s);}
+        if(!ok) {   // a refused snapshot holds the whole world still until the next good one: never silently
+            if(refusedSnapshots_++==0)std::fprintf(stderr,"authority client: refused a snapshot of %zu bytes after tick %u\n",packet.size(),latest_.tick);
+        }
         if(!ok|| (ready_&&(s.tick<=latest_.tick||s.localSlot!=latest_.localSlot||s.ack<latest_.ack)))continue;
         if(ready_&&s.ack>sequence_)continue;
         latest_=std::move(s);

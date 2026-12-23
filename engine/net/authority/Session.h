@@ -110,8 +110,10 @@ public:
     void disconnect(){conn_->close();}   // leave the session (pause menu, hook 19); connected() turns false
     uint32_t nextSequence()const{return sequence_+1;}
     size_t pending()const{return pending_.size();}
+    uint64_t refusedSnapshots()const{return refusedSnapshots_;}   // did not decode or validate
 private:
     actor::Config config_;
+    uint64_t refusedSnapshots_=0;
     world::SpatialWorld collision_;
     std::shared_ptr<const world::LocomotionMap> locomotionMap_;
     std::unique_ptr<Conn> conn_;

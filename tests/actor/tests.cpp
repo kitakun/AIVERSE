@@ -517,6 +517,8 @@ void traversalSnapshots(net::authority::Snapshot base) {
     net::authority::Snapshot decoded;
     CHECK(net::authority::decodeSnapshot(packet,decoded));
     CHECK(decoded.traversal==posed.traversal);
+    auto dodging=base;dodging.traversal[remote[0]]=TraversalPose::Roll;dodging.traversal[remote[1]]=TraversalPose::Dash;   // hook 23
+    CHECK(net::authority::recordsSnapshot(net::authority::snapshotRecords(dodging),decoded));CHECK(decoded.traversal==dodging.traversal);
     CHECK(net::authority::decodeSnapshot(plain,decoded));
     for(auto pose:decoded.traversal)CHECK(pose==TraversalPose::None);
     auto refused=[&](const net::authority::Snapshot& s){net::authority::Snapshot out;return !net::authority::decodeSnapshot(net::authority::encodeSnapshot(s),out);};

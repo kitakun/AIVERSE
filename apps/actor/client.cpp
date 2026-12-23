@@ -626,6 +626,9 @@ struct App {
         Clock::time_point start{},mark{};
         std::vector<std::pair<std::string,double>> parts;
         std::vector<double> frames;
+        double longestTick=0;Clock::time_point tickStart{};
+        void tickBegin(){if(setting)tickStart=Clock::now();}
+        void tickEnd(){if(setting)longestTick=std::max(longestTick,ms(Clock::now()-tickStart));}
         static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
         void begin(){
             if(!setting)return;
@@ -640,8 +643,8 @@ struct App {
                 double sum=0;for(double f:frames)sum+=f;
                 if(sum>=10000){
                     std::sort(frames.begin(),frames.end());
-                    std::fprintf(stderr,"[frame] 10 s: average %.1f, 99%% %.1f, worst %.1f ms, %zu frames\n",sum/double(frames.size()),frames[frames.size()*99/100],frames.back(),frames.size());
-                    frames.clear();
+                    std::fprintf(stderr,"[frame] 10 s: average %.1f, 99%% %.1f, worst %.1f ms, %zu frames, longest tick %.1f ms\n",sum/double(frames.size()),frames[frames.size()*99/100],frames.back(),frames.size(),longestTick);
+                    frames.clear();longestTick=0;
                 }
             }
             start=mark=now;parts.clear();pulse::platformTiming.enabled=true;pulse::platformTiming.ms={};
@@ -710,6 +713,15 @@ struct App {
         const float tilt=std::atan2(way.y,std::hypot(way.x,way.z))/kTurn;
         return {std::atan2(way.x,way.z)/kTurn,atSomebody?std::clamp(tilt,-.12f,.08f):std::clamp(tilt,-.07f,-.015f)};
     }
+    // Seconds between the two snapshots the view moves through; a late one is walked at its own speed, not in one short jump.
+    double snapshotSpan() const {
+        const double normal=1.0/config.snapshotRate;
+        return previousSnapshot.tick&&received.tick>previousSnapshot.tick?std::clamp(double(received.tick-previousSnapshot.tick)/config.tickRate,normal,3*normal):normal;
+    }
+    float shownYaw(const actor::CharacterSnapshot& c,float interpolation) const {   // turns
+        for(const auto& old:previousSnapshot.characters)if(old.slot==c.slot&&old.life==c.life&&old.health>0)return render::lerpTurns(float(old.yaw.toDouble()),float(c.yaw.toDouble()),interpolation);
+        return float(c.yaw.toDouble());
+    }
     // Its keys are not ours, so prediction would stand it up and stop it between two snapshots: show it between the last two instead.
     void followSnapshots(actor::CharacterSnapshot& actor,double dt) const {
         const auto& latest=client->snapshot();const bool fresh=latest.tick!=lastSnapshotTick;
@@ -720,7 +732,7 @@ struct App {
             actor.pos=self.pos;actor.velocity=self.velocity;actor.crouched=self.crouched;actor.prone=self.prone;actor.grounded=self.grounded;
             for(const auto& old:before.characters)
                 if(old.slot==self.slot&&old.life==self.life&&(self.pos-old.pos).lengthSq()<9_fx)
-                    actor.pos=old.pos+(self.pos-old.pos)*fromQ16(int64_t(std::min(1.0,age*config.snapshotRate)*65536));
+                    actor.pos=old.pos+(self.pos-old.pos)*fromQ16(int64_t(std::min(1.0,age/(fresh?1.0/config.snapshotRate:snapshotSpan()))*65536));
         }
     }
     // Hook 38: the curved black border (postfx lensDistortion "bounce") hangs on a loose spring: turning and moving set it off.
@@ -1956,7 +1968,11 @@ struct App {
                 input.action=actor::Action::None;
                 input.buttons&=~uint32_t(actor::Jump|actor::WeaponMask);
             }
-            if(server){server->poll(now);if(!server->step()){accumulated=0;break;}client->poll(now);}
+            if(server){
+                frameLog.tickBegin();server->poll(now);const bool stepped=server->step();frameLog.tickEnd();
+                if(!stepped){accumulated=0;break;}
+                client->poll(now);
+            }
             accumulated-=1.0/config.tickRate;
         }
         // Streamed WorldScene GPU ownership is retired only at this
@@ -2008,8 +2024,12 @@ struct App {
         const auto& weapon=config.weapons[std::min(size_t(actor.weaponIndex),config.weapons.size()-1)];
         snapshotAge+=dt;
 
-        if(client->snapshot().tick!=lastSnapshotTick){previousSnapshot=received;received=client->snapshot();lastSnapshotTick=received.tick;snapshotAge=0;}
-        float interpolation=float(std::min(1.0,snapshotAge*config.snapshotRate));
+        if(client->snapshot().tick!=lastSnapshotTick) {
+            if(frameLog.setting&&lastSnapshotTick&&(snapshotAge>2.5/config.snapshotRate||(client->snapshot().tick-lastSnapshotTick)*config.snapshotRate>2*config.tickRate))
+                std::fprintf(stderr,"[snapshot] the world stood still for %.0f ms, then moved %u ticks at once (%llu refused so far)\n",snapshotAge*1000,client->snapshot().tick-lastSnapshotTick,(unsigned long long)client->refusedSnapshots());
+            previousSnapshot=received;received=client->snapshot();lastSnapshotTick=received.tick;snapshotAge=0;
+        }
+        const float interpolation=float(std::min(1.0,snapshotAge/snapshotSpan()));
         world::Cell origin=geometry.cell(actor.pos);
         bool fxOriginReady=true;
         if(fxOriginValid && origin!=fxOrigin) {
@@ -2231,7 +2251,7 @@ struct App {
                     }
                     draw.persistentId=uint64_t(remote.slot);
                     const float yaw=remote.slot==actor.slot?ownBodyYaw()*6.28318530718f:
-                        float(remote.yaw.toDouble()*6.283185307179586);
+                        shownYaw(remote,interpolation)*6.28318530718f;
                     draw.world=render::mat4::translate(position+render::float3{0,characterHeightOffset,0})
                         *render::mat4::rotateY(yaw)
                         *render::mat4::scale({characterScale,characterScale,characterScale});
@@ -2297,7 +2317,7 @@ struct App {
             if(remote.health>0) {
                 // Every drawn character holds its weapon (hook 9); remotes also in first person.
                 // The local weapon points where the shot goes (the sent aim, converged on the crosshair).
-                const float yaw=remote.slot==actor.slot?sentYaw*6.28318530718f:float(remote.yaw.toDouble()*6.283185307179586);
+                const float yaw=(remote.slot==actor.slot?sentYaw:shownYaw(remote,interpolation))*6.28318530718f;
                 const float pitch=remote.slot==actor.slot?sentPitch*6.28318530718f:float(remote.pitch.toDouble()*6.283185307179586);
                 auto& seen=weaponShotSeen[remote.slot];
                 float& flashLeft=weaponFlash[remote.slot];
@@ -2377,7 +2397,8 @@ struct App {
                 worldPackets.add(wheel);
             }
         }
-        for(const auto& projectile:client->snapshot().projectiles){
+        for(auto projectile:client->snapshot().projectiles){
+            for(const auto& old:previousSnapshot.projectiles)if(old.id==projectile.id&&old.kind==projectile.kind){projectile.pos=old.pos+(projectile.pos-old.pos)*fromQ16(int64_t(interpolation*65536));break;}
             if(projectile.kind==4){auto r=float(config.systems.smokeRadius.toDouble());box(projectile.pos-Vec3{{},config.systems.smokeRadius,{}},{r*2,r*2,r*2},{0.65f,0.68f,0.7f,1});}
             else if(const auto& sprite=rules["actor"]["visual"]["projectileSprite"];!projectile.kind&&sprite.isObject()) {
                 // Hook 21: a camera-facing model (a textured quad facing +Z) and a small light instead of the yellow box.
@@ -2406,7 +2427,7 @@ struct App {
             dc.characterAt=[&](uint8_t slot,Vec3& feet,float& yaw){
                 for(const auto& c:client->snapshot().characters)if(c.slot==slot&&c.health>0) {
                     const bool own=slot==actor.slot;
-                    feet=own?actor.pos:c.pos;yaw=(own?sentYaw:float(c.yaw.toDouble()))*6.28318530718f;
+                    feet=own?actor.pos:c.pos;yaw=(own?sentYaw:shownYaw(c,interpolation))*6.28318530718f;
                     if(!own)for(const auto& old:previousSnapshot.characters)if(old.slot==slot&&old.life==c.life&&old.health>0)
                         feet=old.pos+(c.pos-old.pos)*fromQ16(int64_t(interpolation*65536));
                     return true;
