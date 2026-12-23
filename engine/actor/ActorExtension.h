@@ -145,11 +145,20 @@ struct BotGoal {
     std::optional<uint16_t> command;   // hook 4 command delivered this tick (before extension ticks), as if the bot had sent Action::Extension
     std::optional<uint16_t> commandArg;
     bool interact=false;               // press Interact (pick up loot, use)
+    bool melee=false;                  // hook 32: press Melee (the swing goes where the character looks)
     enum class Evade:uint8_t { None,Roll,Dash };
     Evade evade=Evade::None;           // hook 23: start a roll (rules.actor.motor.roll) or a quick dash this tick, toward evadeDirection
     Vec3 evadeDirection{};             // horizontal, world space; replaces the walking direction of this tick
     std::optional<Vec3> aimAt;         // hook 23: with targetSlot: aim here instead of at its centre (to lead a target with slow shots)
     bool direct=false;                 // hook 20: moveTo is a waypoint the project already planned: walk straight at it, no engine path check
+};
+// Hook 33: what a hosted game tells an online server (engine/net/OnlineHost.h) for its list and its live map. Every extension fills in
+// what it knows; `plan` and `live` hold JSON values by name.
+struct ActorOnlineReport {
+    std::string phase="Lobby",place;           // place: where the game takes place now, as the list shows it; empty: nowhere special
+    uint32_t placeId=0;                        // changes with the place
+    bool wantPlan=false;                       // the plan of the place is wanted (once per place)
+    std::map<std::string,std::string> plan,live;
 };
 // One project feature, as a registration record (like game::HostSystemsKind): plain data and callbacks over the World, no class
 // hierarchy (tools/ecs/check_ecs.py forbids `virtual` in simulation code). The record is stateless; extension state is World data.
@@ -199,6 +208,8 @@ struct ActorExtension {
     // Hook 28: every shot, pellet, projectile step and explosion of this tick, in the order they happened, after onInventoryChange
     // and before onCommand. For things without a collider (a lamp, a glass pane). A transient of the tick, like the item ledger.
     std::function<void(ActorExtensionContext&,const ActorShot&)> onShot;
+    // Hook 33: read-only, a few times a second while the game is hosted online. Never part of the simulation.
+    std::function<void(const Simulation&,ActorOnlineReport&)> online;
 };
 constexpr uint32_t packExtensionCommand(uint16_t commandId,uint16_t arg){return uint32_t(commandId)<<16|arg;}
 // Replaces an extension of the same name. Register before any Simulation is set up.

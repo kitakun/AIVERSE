@@ -74,6 +74,7 @@ bool ActorHost::thinkBot(Simulation& sim,CharacterRef a) {
         if(driven->interact)in.action=Action::Interact;
         if(driven->sprint)in.buttons|=Sprint;
         if(driven->crouch)in.buttons|=Crouch;
+        if(driven->melee)in.buttons|=Melee;   // hook 32
         if(driven->evade!=BotGoal::Evade::None){   // hook 23
             const Vec3 flat{driven->evadeDirection.x,{},driven->evadeDirection.z};
             if(flat!=Vec3{}){

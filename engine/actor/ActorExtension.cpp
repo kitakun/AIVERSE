@@ -246,6 +246,11 @@ bool ActorRecordSink::put(uint16_t id,std::string_view bytes) {
     if(bytes.size()>kExtensionRecordMax)return false;
     records[id]=std::string(bytes);return true;
 }
+ActorOnlineReport ActorHost::onlineReport(const Simulation& sim,bool wantPlan) const {
+    ActorOnlineReport report;report.wantPlan=wantPlan;
+    for(const auto& e:extensions_)if(e.online)e.online(sim,report);
+    return report;
+}
 std::vector<std::string> ActorHost::extensionNames() const {
     std::vector<std::string> names;for(const auto& e:extensions_)names.push_back(e.name);return names;
 }
