@@ -56,6 +56,7 @@ struct ClientLight {
     // (world; only x and z count). Without a room the light passes walls.
     float panelX=0,panelZ=0;
     std::optional<world::Bounds> room;
+    float floorBeyond=0;                  // hook 42: > 0: walls and ceilings farther than this many metres (sideways) stay as they are
     bool shadows=false;                   // hook 34: may be one of the lamps that cast shadows (rules.actor.visual.lampShadows)
 };
 // Hook 35: what one character wears on top of its look (hair, hats, colours). Drawing only.

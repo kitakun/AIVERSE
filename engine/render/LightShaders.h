@@ -493,6 +493,7 @@ namespace aiverse::render::shaders {
     "        vec4 lamp = l_interior[i]; vec3 d = lamp.xyz - wpos; vec2 panel = l_lampShape[i * 2].xy;\n" \
     "        d.xz += clamp(-d.xz, -panel, panel); float d2 = dot(d, d), ndl = dot(n, d);\n" \
     "        if (ndl <= 0.0 || d2 >= 256.0) continue;\n" \
+    "        { float only = -l_lampShape[i * 2].z; if (only > 0.0 && n.y < 0.5 && dot(d.xz, d.xz) > only * only) continue; } /* hook 42 */\n" \
     "        float down = floor(lamp.w / 8388608.0), rest = lamp.w - down * 8388608.0;\n" \
     "        float r = floor(rest / 262144.0) * 0.5; rest = mod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \
@@ -976,6 +977,7 @@ namespace aiverse::render::shaders {
     "        float4 lamp = l.interior[i]; float3 d = lamp.xyz - wpos; float2 panel = l.lampShape[i * 2].xy;\n" \
     "        d.xz += clamp(-d.xz, -panel, panel); float d2 = dot(d, d), ndl = dot(n, d);\n" \
     "        if (ndl <= 0.0 || d2 >= 256.0) continue;\n" \
+    "        { float only = -l.lampShape[i * 2].z; if (only > 0.0 && n.y < 0.5 && dot(d.xz, d.xz) > only * only) continue; } /* hook 42 */\n" \
     "        float down = floor(lamp.w / 8388608.0), rest = lamp.w - down * 8388608.0;\n" \
     "        float r = floor(rest / 262144.0) * 0.5; rest = fmod(rest, 262144.0);\n" \
     "        float a = 1.0 - d2 / (r * r); if (a <= 0.0) continue;\n" \

@@ -135,6 +135,7 @@ Config readConfig(const Json& root) {
             if(v.bulletSpeed<=Real{})throw JsonError("actor.weapon.flight requires bulletSpeed > 0");
             if(!w["flight"].has("gravity"))v.flight.gravity=v.bulletGravity;
         }
+        v.push=number(w,"push",Real{},Real{},30_fx);
         v.penetration=number(w,"penetration",Real{},Real{},10_fx);
         v.headMultiplier=number(w,"headMultiplier",2_fx,1_fx,5_fx);
         v.limbMultiplier=number(w,"limbMultiplier",Real::fromRatio(3,4),Real::fromRatio(1,10),1_fx);
@@ -490,7 +491,7 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
     // CharacterRef and create or retire entities. Keep their event order explicit.
     SystemAccess actorAccess;
     actorAccess.write<CharacterId, CharacterBody, CharacterHealth, CharacterWeapons,
-                      CharacterInventory, CharacterControl, CharacterAction, CharacterMelee>()
+                      CharacterInventory, CharacterControl, CharacterAction, CharacterMelee, LocomotionBody>()
         .write<Projectile, Vehicle, Loot, lib::systems::GearLoadout>()
         .readResource<CharacterIndex>()
         .writeResource<State, world::RegionDirtyQueue>().changesStructure().hasOrderedEffects();
@@ -505,7 +506,7 @@ void ActorHost::setup(Simulation& sim,const Json& rules,const Json& map) {
         actor.tickOrdinaryProjectiles(s);
     });
     sim.addSystem(SystemAccess::named("actor").include(actorAccess)
-        .write<BotMemory, LocomotionBody, vehicles::VehicleDrive, vehicles::VehicleOccupant>()
+        .write<BotMemory, vehicles::VehicleDrive, vehicles::VehicleOccupant>()
         .read<world::RegionStableIdentity, world::RegionDormantAnchor>()
         .readResource<world::RegionEntityLedger>()
         .writeResource<world::SimulationLodDiagnostics, vehicles::RaceState>(),[](Simulation& s){host(s).tick(s);});

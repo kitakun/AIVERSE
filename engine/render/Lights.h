@@ -75,6 +75,7 @@ struct PointLight {
     // (min x, min z, max x, max z); an empty rectangle means no walls.
     float panelX = 0, panelZ = 0;
     float4 room{0, 0, 0, 0};
+    float floorBeyond = 0;       // hook 42: > 0: farther than this sideways it only lights surfaces that face up
 
     void makeSpot(float3 direction, float coneAngleDeg, float softness = 0.6f) {
         dir = normalize(direction);

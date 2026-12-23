@@ -33,6 +33,7 @@ struct WeaponConfig {
     int32_t damage=25,magazine=30,reserve=120;
     uint32_t interval=6,reloadTicks=120;
     Real range=300_fx,spread{},hipSpread{},moveSpread{},recoil{},bulletSpeed{},bulletGravity=10_fx,penetration{};
+    Real push{};   // hook 41: metres per second a direct hit adds along the shot (needs rules `locomotion`)
     Real headMultiplier=2_fx,limbMultiplier=Real::fromRatio(3,4);
     int32_t price=600;
     uint32_t pellets=1,switchTicks=15;

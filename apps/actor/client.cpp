@@ -1021,6 +1021,8 @@ struct App {
             renderer.setShadowMapSize(int(shadows.getInt(weak?"weakSize":"size",weak?1024:2048)));renderer.setShadowQuality(render::ShadowQuality::High);
             renderer.lights.setToonLampShadows(int(shadows.getInt(weak?"weakLamps":"lamps",weak?2:4)),float(shadows["range"].toDouble(14)),float(shadows["light"].toDouble(0.15)));
         }
+        // Hook 40: a material seen for the first time is compiled in the background; it appears when it is ready (HUD: state.loading).
+        if(!render::Renderer3D::mobileGlslBackend(device))renderer.setAsyncPipelineCompiles(true);
         prisma.setGpuDeviceLease(gpuLifetime->lease());prisma.init(device);
         {std::vector<std::string> issues;prisma.configure(postfx,map["postfx"],&issues);for(const auto& issue:issues)std::fprintf(stderr,"actor client: postfx: %s\n",issue.c_str());}
         prisma.setQuality(render::Prisma::defaultQualityFor(device,platform::isTouchDevice()));
@@ -1453,8 +1455,11 @@ struct App {
                 if(respawn)player.restart=true;
                 if(auto* slots=characterPresentation.tryGet<motionweave::AnimationMontageSlotsComponent>(e)) {
                     if(respawn)slots->players.clear();
+                    // Hook 39: the server does not say where a hit came from, so the reactions take turns.
+                    static constexpr const char* hits[]{"hitFront","hitLeft","hitBack","hitRight"};
+                    const char* hitMontage=hits[(client->snapshot().tick/7+remote.slot)%4];
                     for(const auto& [enabled,action] : std::initializer_list<std::pair<bool,const char*>>{
-                        {!evadeMontage.empty(),evadeMontage.c_str()},{triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
+                        {!evadeMontage.empty(),evadeMontage.c_str()},{triggers.hurt,hitMontage},{triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
                         if(!enabled)continue;
                         const auto asset=montages.find(action);
                         if(asset!=montages.end())
@@ -2307,7 +2312,7 @@ struct App {
                 lamp.radius=light.radius;lamp.color=light.color;lamp.intensity=light.intensity;
                 if(light.coneDegrees>0)lamp.makeSpot(light.direction,light.coneDegrees);
                 lamp.shadowMode=light.shadows?render::ShadowVisibilityMode::Auto:render::ShadowVisibilityMode::Off;
-                lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;
+                lamp.panelX=light.panelX;lamp.panelZ=light.panelZ;lamp.floorBeyond=light.floorBeyond;
                 if(light.room){const auto lo=visual(world::relativeTo(light.room->min,origin,32)),hi=visual(world::relativeTo(light.room->max,origin,32));lamp.room={lo.x,lo.z,hi.x,hi.z};}
                 renderer.lights.add(lamp);
             };
@@ -2359,6 +2364,7 @@ struct App {
                     state.set("current",Json::number(int64_t(hud.armed?int(actor.weaponIndex):-1)));
                     state.set("selected",Json::number(int64_t(actor.weaponIndex)));   // the chosen slot even when it is empty (fists)
                     state.set("slots",std::move(slots));
+                    state.set("loading",Json::number(int64_t(renderer.pendingPipelineCompiles()+requestedModels.size())));   // hook 40
                     state.set("ext",std::move(extensionValues));
                     lua_pushnumber(gameUiLua,lua_Number(dt));ui::luaPushJson(gameUiLua,state);
                     if(lua_pcall(gameUiLua,2,0,0)!=LUA_OK){

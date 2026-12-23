@@ -187,7 +187,17 @@ bool ActorHost::traceShot(Simulation& sim,uint8_t source,Vec3 eye,Vec3 delta,int
     lib::mechanics::resolveOrderedProjectileImpact(
         {kNullEntity,characterEntity(sim,source),victimEntity,point,
          Real::fromInt(amount),Real{}},
-        [&](Entity) { damage(sim,source,character(sim,victim),amount,head); },
+        [&](Entity) {
+            auto target=character(sim,victim);const auto health=target.health;
+            damage(sim,source,target,amount,head);
+            // Hook 41: only a hit that hurt, and only whoever survives it. The movement's own braking ends it; in the air it also lifts.
+            auto* l=sim.world().tryGet<LocomotionBody>(victimEntity);
+            if(weapon.push<=Real{}||!l||target.vehicle||target.health<=0||target.health>=health)return;
+            Vec3 way{delta.x,{},delta.z};if(way.lengthSq()<=Real::fromRatio(1,10000))return;
+            auto& v=l->state.motion.velocity;v+=fxNormalize(way)*weapon.push;
+            if(!target.grounded)v.y=fxMax(v.y,Real{})+weapon.push/4;
+            target.velocity=v;
+        },
         [](Entity) {},
         [](Vec3,Real,auto&&) {},
         [](Entity) {return false;},
