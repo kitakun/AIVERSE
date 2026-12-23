@@ -21,7 +21,13 @@ struct SpringBoneChain {
     // Per step of a 60 Hz frame: share of the speed lost, pull to the animated shape; inert: share of the body's movement the
     // bones follow at once (1: no lag); stiffness 0..1 narrows how far a bone may leave its animated place.
     float damping = 0.1f, elasticity = 0.03f, stiffness = 0.1f, inert = 0.8f;
+    float stretch = 0;    // chain only: share of its length by which a bone may grow or shrink
     float rootTurn = 1;   // chain only: how much the root bone turns after its child (0: a scalp stays on its head)
+    // chain only: the middle of what the chain lies on (a head), in the space of the root's parent, and the share of its animated
+    // distance from there that a bone always keeps. 0: nothing in the way.
+    render::float3 center;
+    float keepOut = 0;
+    int parentNode = -1;
     float reach = 0.12f, lean = 1.5f, slide = 1;   // float only: greatest lag in metres, radians per metre of lag, share of the lag it moves
 };
 
@@ -48,11 +54,15 @@ inline SpringBoneChain compileSpringBones(const render::Model& model, const Json
     out.lean = number("lean", out.lean, 20);
     out.slide = number("slide", out.slide, 1);
     out.rootTurn = number("rootTurn", out.rootTurn, 1);
+    out.stretch = number("stretch", out.stretch, 1);
+    out.keepOut = number("keepOut", out.keepOut, 1);
+    if (const Json& at = def["center"]; at.isArray() && at.size() == 3) out.center = {float(at[size_t(0)].toDouble()), float(at[size_t(1)].toDouble()), float(at[size_t(2)].toDouble())};
     const std::string name = def.getStr("bone");
     int root = -1;
     for (size_t i = 0; i < model.nodes.size() && root < 0; ++i) if (model.nodes[i].name == name) root = int(i);
     if (root < 0) throw std::invalid_argument("springs: no bone '" + name + "' in the model");
     out.bones.push_back({root, -1});
+    out.parentNode = model.nodes[size_t(root)].parent;
     for (size_t i = 0; i < out.bones.size(); ++i)   // parents come before their children
         for (const int child : model.nodes[size_t(out.bones[i].node)].children) out.bones.push_back({child, int(i)});
     return out;
@@ -98,6 +108,8 @@ inline void updateSpringBones(const SpringBoneChain& chain, SpringBoneState& sta
         if (fresh || std::memcmp(&now, &bone.written, sizeof now) != 0) bone.animated = now;
         pose[i] = world * bone.animated;
     }
+    const bool blocked = chain.keepOut > 0 && !chain.floats && chain.parentNode >= 0 && size_t(chain.parentNode) < matrices.size();
+    const float3 middle = blocked ? (world * matrices[size_t(chain.parentNode)]).transformPoint(chain.center) : float3{};
     const float3 anchor = origin(pose[0]);
     float3 move = anchor - state.anchor;
     state.anchor = anchor;
@@ -134,7 +146,13 @@ inline void updateSpringBones(const SpringBoneChain& chain, SpringBoneState& sta
             if (const float reached = render::length(off); reached > most) bone.position = shape + off * (most / reached);
             if (parent >= 0) {
                 const float3 out = bone.position - hinge;
-                if (const float reached = render::length(out); reached > 1e-6f) bone.position = hinge + out * (render::length(arm) / reached);
+                const float whole = render::length(arm);
+                if (const float reached = render::length(out); reached > 1e-6f) bone.position = hinge + out * (std::clamp(reached, whole * (1 - chain.stretch), whole * (1 + chain.stretch)) / reached);
+                if (blocked) {
+                    const float3 from = bone.position - (middle - behind);
+                    const float least = render::length(rest - (middle - behind)) * chain.keepOut;
+                    if (const float reached = render::length(from); reached < least && reached > 1e-6f) bone.position = bone.position + from * (least / reached - 1);
+                }
             }
             bone.velocity = (bone.position - start) * (1.0f / step);
         }

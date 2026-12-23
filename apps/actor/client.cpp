@@ -790,6 +790,24 @@ struct App {
     std::map<std::string,CharacterLook> characterLooks;
     std::map<uint8_t,std::map<std::string,float>> characterSmoothed;   // eased graph parameters per slot
     std::map<uint8_t,std::vector<motionweave::SpringBoneState>> characterSprings;   // hook 25, one per chain of the look
+    struct WornPart {   // hook 35: a part with spring bones on one character
+        const render::Model* model=nullptr;
+        std::vector<motionweave::SpringBoneState> springs;
+        std::vector<render::mat4> bones;   // alive until the frame is rendered
+    };
+    std::map<uint8_t,std::map<std::string,WornPart>> wornParts;
+    std::map<std::string,std::vector<motionweave::SpringBoneChain>> wornSprings;   // per part model
+    const std::vector<motionweave::SpringBoneChain>& springsOf(const std::string& path,const render::Model& model,const Json& spring) {
+        const auto [found,fresh]=wornSprings.try_emplace(path);
+        if(fresh)for(const auto& node:model.nodes) {
+            if(node.name.rfind("swing.",0)!=0||(node.parent>=0&&model.nodes[size_t(node.parent)].name.rfind("swing.",0)==0))continue;
+            Json def=spring;for(const auto& [key,value]:spring["chains"][node.name.substr(6)].members())def.set(key,value);
+            def.set("bone",Json::string(node.name));
+            try{found->second.push_back(motionweave::compileSpringBones(model,def));}
+            catch(const std::exception& error){std::fprintf(stderr,"actor client: %s: %s\n",path.c_str(),error.what());}
+        }
+        return found->second;
+    }
     std::map<uint8_t,std::string> characterLookOf;                     // look each presentation entity was built with
     std::string characterLookName(uint8_t slot) const {
         for(const auto& e:actor::actorClientExtensions())if(e.characterLook&&extensionActive(e.name))
@@ -804,7 +822,7 @@ struct App {
     std::map<uint8_t,std::vector<render::Material>> wornMaterials;   // hook 35: alive until the frame is rendered
     // Hook 35, after the pose is final: hides bones, recolours materials and adds the parts to `packets`.
     void dressCharacter(gfx::Device& device,uint8_t slot,const actor::ClientCharacterWear& wear,render::ModelDraw& draw,
-                        std::vector<render::mat4>& bones,::aiverse::view::ScenePacketBatch& packets) {
+                        std::vector<render::mat4>& bones,::aiverse::view::ScenePacketBatch& packets,float dt) {
         const render::Model& model=*draw.model;
         for(const auto& name:wear.hiddenBones) {
             const int root=model.findNode(name);
@@ -831,6 +849,14 @@ struct App {
             packet.id=uint64_t(1)<<40|uint64_t(slot)<<8|index;packet.generation=1;
             packet.draw.model=worn;packet.draw.world=draw.world*bones[size_t(bone)];
             packet.draw.outline=draw.outline;packet.draw.tint=part.tint;
+            if(part.spring.isObject()&&!worn->skins.empty()) {
+                const auto& chains=springsOf(part.model,*worn,part.spring);
+                auto& mine=wornParts[slot][part.model];
+                if(mine.model!=worn){mine={};mine.model=worn;}
+                mine.bones=worn->bindWorld;mine.springs.resize(chains.size());
+                for(size_t s=0;s<chains.size();++s)motionweave::updateSpringBones(chains[s],mine.springs[s],packet.draw.world,mine.bones,dt);
+                packet.draw.nodeWorld=&mine.bones;
+            }
             packets.add(std::move(packet));
         }
     }
@@ -1487,7 +1513,7 @@ struct App {
             if(!body && !characterModel)continue;
             if(auto built=characterEntities.find(remote.slot);built!=characterEntities.end()&&characterLookOf[remote.slot]!=lookName) {
                 characterPresentation.destroy(built->second);   // the look finished loading or changed
-                characterEntities.erase(built);characterSprings.erase(remote.slot);
+                characterEntities.erase(built);characterSprings.erase(remote.slot);wornParts.erase(remote.slot);
             }
             characterLookOf[remote.slot]=lookName;
             const auto& montages=body?body->montages:characterMontages;
@@ -1632,7 +1658,7 @@ struct App {
             if(!presentSlots.contains(it->first)) {
                 characterPresentation.destroy(it->second);
                 characterLives.erase(it->first);
-                characterActions.erase(it->first);characterSmoothed.erase(it->first);characterSprings.erase(it->first);characterPose.erase(it->first);characterLookOf.erase(it->first);
+                characterActions.erase(it->first);characterSmoothed.erase(it->first);characterSprings.erase(it->first);wornParts.erase(it->first);characterPose.erase(it->first);characterLookOf.erase(it->first);
                 it=characterEntities.erase(it);
             } else ++it;
         }
@@ -2305,7 +2331,7 @@ struct App {
                                 auto& springs=characterSprings[remote.slot];springs.resize(body->springs.size());
                                 for(size_t s=0;s<springs.size();++s)motionweave::updateSpringBones(body->springs[s],springs[s],draw.world,posed->matrices,float(dt));
                             }
-                            if(body)if(const auto* wear=characterWear(remote.slot))dressCharacter(device,remote.slot,*wear,draw,posed->matrices,remotePackets);
+                            if(body)if(const auto* wear=characterWear(remote.slot))dressCharacter(device,remote.slot,*wear,draw,posed->matrices,remotePackets,float(dt));
                             draw.nodeWorld=&posed->matrices;
                             draw.pose=&posed->local;
                             submitCharacter(draw);

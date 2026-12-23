@@ -34,6 +34,19 @@ void springBones() {
     const auto scalp=compileSpringBones(model,Json::parse(R"({"bone":"b0","rootTurn":0})"));
     {SpringBoneState s;std::vector<mat4> m;for(int f=0;f<40;++f){m=pose;updateSpringBones(scalp,s,mat4::translate({float(f)*0.08f,0,0}),m,1/60.f);}
      CHECK(close(m[0].transformDir({0,1,0}),{0,1,0},1e-4f)&&at(m[3]).x<-0.03f);}
+    // "stretch": a bone gives way along its own direction, up and down on a hanging chain, and comes back.
+    const auto rubber=compileSpringBones(model,Json::parse(R"({"bone":"b0","stretch":0.5,"inert":0.3})"));
+    {SpringBoneState s;std::vector<mat4> m;const auto length=[&]{return render::length(at(m[1])-at(m[0]));};
+     for(int f=0;f<20;++f){m=pose;updateSpringBones(rubber,s,mat4::translate({0,float(f)*0.05f,0}),m,1/60.f);}
+     CHECK(length()>0.105f);
+     for(int f=0;f<240;++f){m=pose;updateSpringBones(rubber,s,mat4::translate({0,0.95f,0}),m,1/60.f);}
+     CHECK(std::abs(length()-0.1f)<2e-3f);}
+    // "keepOut": swinging down onto the head (its middle at b0) stops there; without it the chain folds over it.
+    {float least[2];int k=0;for(const char* def:{R"({"bone":"b1","inert":0,"stiffness":0})",R"({"bone":"b1","inert":0,"stiffness":0,"center":[0,0.1,0],"keepOut":0.95})"}) {
+        const auto hair=compileSpringBones(model,Json::parse(def));SpringBoneState s;std::vector<mat4> m;least[k]=1;
+        for(int f=0;f<30;++f){m=pose;updateSpringBones(hair,s,mat4::translate({float(f)*0.05f,float(f)*-0.08f,0}),m,1/60.f);least[k]=std::min(least[k],render::length(at(m[3])-float3{0,1.7f,0}));}
+        ++k;}
+     CHECK(least[0]<0.3f&&least[1]>0.4f*0.95f-1e-3f);}
     // Standing still changes nothing; a teleport does not whip the hair; a pose that was not refreshed is not bent twice.
     SpringBoneState s;auto m=pose;
     for(int i=0;i<30;++i){m=pose;updateSpringBones(chain,s,mat4::translate({0,0,0}),m,1/60.f);}

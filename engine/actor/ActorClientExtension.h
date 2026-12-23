@@ -65,6 +65,10 @@ struct ClientCharacterWear {
     struct Part {
         std::string model,bone;            // a static model in the space of that bone of the look
         render::float4 tint{1,1,1,1};      // linear, multiplies the model's colours
+        // Spring bones of a part with a skeleton: the numbers of a look's "springs" entry (without "bone"), for every chain of the model
+        // whose root is named "swing.<name>". Null: the part is rigid. The same model always gets the same numbers.
+        // "chains": {<name>: {...}} replaces some of them for one chain.
+        Json spring;
     };
     std::vector<Part> parts;
     std::vector<std::pair<std::string,render::float3>> colors;   // material of the look's model -> its base colour (linear)
