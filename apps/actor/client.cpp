@@ -159,12 +159,12 @@ struct App {
     render::Renderer3D renderer;render::Prisma prisma;Json postfx;render::ImGuiLayer gui;render::Mesh cube;
     // Hook 13: the project's own HUD. When the game ships ui/hud.rml it is drawn with RmlUi (+ Lua) over the scene and
     // fed by the data model "hud" below; the ImGui status window is then a debug view (AIVERSE_ACTOR_DEBUG_HUD=1).
-    struct HudSlot { int key=0; Rml::String name,icon; bool owned=false,current=false; };
+    struct HudSlot { int key=0; Rml::String name,icon; bool owned=false,current=false; int ammo=0,reserve=0; };
     struct HudModel {
         int health=0,maxHealth=100,healthPercent=0,ammo=0,reserve=0;
         bool armed=false,reloading=false,dead=false;
         Rml::String weapon,status;
-        std::vector<HudSlot> slots;
+        std::vector<HudSlot> slots=std::vector<HudSlot>(4);   // a document may name the slots before the first update
         std::vector<Rml::String> lines;   // ActorClientExtension::hud lines (e.g. the lobby portal countdown)
     };
     ui::UiLayer gameUi;lua_State* gameUiLua=nullptr;bool projectHud=false,debugHud=false,hudLuaFailed=false;
@@ -310,6 +310,7 @@ struct App {
         if(auto slot=c.RegisterStruct<HudSlot>()){
             slot.RegisterMember("key",&HudSlot::key);slot.RegisterMember("icon",&HudSlot::icon);slot.RegisterMember("name",&HudSlot::name);
             slot.RegisterMember("owned",&HudSlot::owned);slot.RegisterMember("current",&HudSlot::current);
+            slot.RegisterMember("ammo",&HudSlot::ammo);slot.RegisterMember("reserve",&HudSlot::reserve);
         }
         c.RegisterArray<std::vector<HudSlot>>();
         c.RegisterArray<std::vector<Rml::String>>();
@@ -491,7 +492,8 @@ struct App {
         }
         return weaponPose(c,position,yaw,pitch,nullptr);
     }
-    // Hook 36: rules.actor.weapons[i].look = {"model": GLB (+Z forward, origin at the grip), "scale", "icon": HUD sprite}.
+    // Hook 36: rules.actor.weapons[i].look = {"model": GLB (+Z forward), "scale", "grip": the point of the model that lies in the palm
+    // (default: its origin), "icon": HUD sprite}.
     const Json& weaponLook(size_t index) const {return rules["actor"]["weapons"][index]["look"];}
     void drawWeapon(gfx::Device& device,::aiverse::view::ScenePacketBatch& batch,const actor::CharacterSnapshot& c,const WeaponPose& pose,float flash) {
         const auto& weapon=config.weapons[std::min(size_t(c.weaponIndex),config.weapons.size()-1)];
@@ -514,6 +516,11 @@ struct App {
                 ::aiverse::view::Object packet;
                 packet.id=uint64_t(2)<<40|c.slot;packet.generation=1;
                 packet.draw.model=model;packet.draw.world=pose.world*render::mat4::scale({size,size,size});
+                if(const auto& grip=custom["grip"];grip.isArray()) {
+                    float at[3]{};size_t i=0;
+                    for(const auto& v:grip.items())if(i<3)at[i++]=-float(v.toDouble(0.0));
+                    packet.draw.world=packet.draw.world*render::mat4::translate({at[0],at[1],at[2]});
+                }
                 packet.draw.outline={0.004f,0.004f,0.012f,0.009f};
                 batch.add(std::move(packet));
             }
@@ -572,6 +579,25 @@ struct App {
         requestModel(path,render::ModelLoadPriority::Visible);
         return nullptr;
     }
+    // Hook 45: until everything of rules.actor.visual.preload and the first scene's shaders are ready the game is "opening": the
+    // project's HUD covers the screen (state.opening), the player stands still, and models and looks load as fast as they can.
+    bool opening=false;float openingReady=0,openingSeconds=0;
+    size_t modelsWaiting() const {
+#ifndef __EMSCRIPTEN__
+        return requestedModels.size();
+#else
+        return modelQueue.size();
+#endif
+    }
+    void updateOpening(float dt) {
+        if(!opening)return;
+        constexpr float kSettled=0.4f,kLongest=60;   // seconds: the shaders of a model are only known once it has been drawn
+        openingSeconds+=dt;
+        openingReady=client->ready()&&modelsWaiting()==0&&renderer.pendingPipelineCompiles()==0?openingReady+dt:0;
+        if(openingReady<kSettled&&openingSeconds<kLongest)return;
+        opening=false;
+        std::fprintf(stderr,"actor client: open after %.1f s, %zu models\n",openingSeconds,extensionModels.size());
+    }
     void preloadModels() {
 #ifndef __EMSCRIPTEN__
         modelQueue.setWorkerCount(std::clamp<size_t>(std::thread::hardware_concurrency()/2,1,4));
@@ -585,6 +611,36 @@ struct App {
                 if(file.path().extension()==".glb")requestModel(path+file.path().filename().string(),render::ModelLoadPriority::Background);
         }
     }
+    // AIVERSE_FRAME_LOG=<ms>: every frame that took longer, with what it spent the time on, and a summary every 10 seconds.
+    struct FrameLog {
+        using Clock=std::chrono::steady_clock;
+        const char* setting=std::getenv("AIVERSE_FRAME_LOG");
+        double limitMs=setting?std::max(1.0,std::atof(setting)):0;
+        Clock::time_point start{},mark{};
+        std::vector<std::pair<std::string,double>> parts;
+        std::vector<double> frames;
+        static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
+        void begin(){
+            if(!setting)return;
+            const auto now=Clock::now();
+            if(start!=Clock::time_point{}){
+                const double total=ms(now-start);frames.push_back(total);
+                if(total>limitMs){
+                    std::fprintf(stderr,"[frame] %.1f ms:",total);
+                    for(const auto& [name,time]:parts)if(time>=0.5)std::fprintf(stderr," %s %.1f",name.c_str(),time);
+                    std::fprintf(stderr," between %.1f\n",ms(now-mark));
+                }
+                double sum=0;for(double f:frames)sum+=f;
+                if(sum>=10000){
+                    std::sort(frames.begin(),frames.end());
+                    std::fprintf(stderr,"[frame] 10 s: average %.1f, 99%% %.1f, worst %.1f ms, %zu frames\n",sum/double(frames.size()),frames[frames.size()*99/100],frames.back(),frames.size());
+                    frames.clear();
+                }
+            }
+            start=mark=now;parts.clear();
+        }
+        void part(const char* name){if(!setting)return;const auto now=Clock::now();parts.emplace_back(name,ms(now-mark));mark=now;}
+    } frameLog;
     void uploadReadyModels(gfx::Device& device) {
 #ifdef __EMSCRIPTEN__
         if(modelQueue.empty())return;
@@ -597,12 +653,13 @@ struct App {
 #else
         const auto start=std::chrono::steady_clock::now();
         render::AsyncModelCpuQueue::Prepared ready;
-        while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(4)&&modelQueue.pollReady(ready)) {
+        while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(opening?25:4)&&modelQueue.pollReady(ready)) {
             const std::string path=ready.source.substr(projectRoot.size()+1);
             if(ready.model&&!render::uploadModel(device,*ready.model)){render::releaseModel(device,*ready.model);ready.model.reset();}
             if(!ready.model)std::fprintf(stderr,"actor client: model %s did not load%s%s\n",path.c_str(),ready.warnings.empty()?"":": ",ready.warnings.empty()?"":ready.warnings.back().c_str());
             requestedModels.erase(path);
             extensionModels[path]=std::move(ready.model);
+            frameLog.part(path.c_str()+path.rfind('/')+1);
         }
 #endif
     }
@@ -736,7 +793,7 @@ struct App {
         for(const auto& c:client->snapshot().characters)wanted.insert(characterLookName(c.slot));
         for(const auto& [name,entry]:defs.members()) {
             auto& look=characterLooks[name];
-            if(look.graph||look.failed||(entry.has("file")&&!wanted.count(name)))continue;
+            if(look.graph||look.failed||(entry.has("file")&&!wanted.count(name)&&!opening))continue;
             const Json& def=lookDefinition(entry);
             const std::string file=def.getStr("model");
             const auto known=extensionModels.find(file);
@@ -756,6 +813,7 @@ struct App {
                 look.springs.clear();
                 for(const auto& spring:def["springs"].items())look.springs.push_back(motionweave::compileSpringBones(*model,spring));
                 look.graph=render::AnimationGraph::compile(*model,def["animationGraph"]);
+                return;   // one per frame: a new crew comes with a dozen of them
             } catch(const std::exception& error) {
                 std::fprintf(stderr,"actor client: look %s: %s (box fallback)\n",name.c_str(),error.what());
                 look.failed=true;look.graph.reset();
@@ -1055,6 +1113,7 @@ struct App {
         preloadModels();
         lang.load([](const auto& path,auto& out){return platform::readContentFile(path,out);},"en",{"engine/lang"});
         initProjectHud(device);   // after the language table: "@key" texts are translated while the document loads
+        opening=projectHud;
         Simulation sim({1,config.tickRate,0},std::make_unique<game::GameCore>());actor::provideProjectFiles(sim,contentReader);sim.setup(rules,map);
         geometry=actor::host(sim).collision();activeExtensions=actor::host(sim).extensionNames();
         rotatedBoxes.clear();hiddenColliders.clear();cameraIgnoredColliders.clear();mapHasRotatedBoxes=false;
@@ -1458,8 +1517,11 @@ struct App {
                     // Hook 39: the server does not say where a hit came from, so the reactions take turns.
                     static constexpr const char* hits[]{"hitFront","hitLeft","hitBack","hitRight"};
                     const char* hitMontage=hits[(client->snapshot().tick/7+remote.slot)%4];
+                    const char* asked=nullptr;   // hook 43
+                    for(const auto& ext:actor::actorClientExtensions())
+                        if(!asked&&ext.characterMontage&&extensionActive(ext.name))asked=ext.characterMontage(remote.slot);
                     for(const auto& [enabled,action] : std::initializer_list<std::pair<bool,const char*>>{
-                        {!evadeMontage.empty(),evadeMontage.c_str()},{triggers.hurt,hitMontage},{triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
+                        {asked!=nullptr,asked},{!evadeMontage.empty(),evadeMontage.c_str()},{triggers.hurt,hitMontage},{triggers.death,"death"},{triggers.reload,"reload"},{triggers.fire,"shot"}}) {
                         if(!enabled)continue;
                         const auto asset=montages.find(action);
                         if(asset!=montages.end())
@@ -1664,6 +1726,7 @@ struct App {
 #endif
     void frame(gfx::Device& device,double dt, std::optional<unsigned> fixedSteps = {}) {
         const auto frameStarted=terraweave::HorizonFrameTimingBridge::Clock::now();
+        frameLog.begin();
         if((!menuAction.empty()&&!runMenuAction())||quitting)return;   // hook 19
         // Shader variants invalidated by quality/instance changes belong
         // to the host Device and retire only after real GPU completion.
@@ -1684,7 +1747,9 @@ struct App {
         }
 #endif
         client->updateStreaming();client->poll(now);if(server)server->poll(now);
-        uploadReadyModels(device);updateCharacterLooks(device);
+        frameLog.part("network");
+        uploadReadyModels(device);updateCharacterLooks(device);updateOpening(float(std::min(dt,0.25)));
+        frameLog.part("looks");
         bool cursor=false;   // hook 22
         for(const auto& e:actor::actorClientExtensions())if(e.wantsCursor&&extensionActive(e.name)&&e.wantsCursor())cursor=true;
         if(cursor!=hudCursor){hudCursor=cursor;if(!menuOpen&&!settingsOpen)platform::setPointerLock(!cursor);}
@@ -1756,6 +1821,8 @@ struct App {
                 if(ic.sent){input.action=actor::Action::Extension;input.argument=ic.packed;}
             }
         }
+        if(input.action==actor::Action::None)for(const auto& e:actor::actorClientExtensions())if(e.report&&extensionActive(e.name))   // hook 44
+            if(const auto command=e.report(renderer.pendingPipelineCompiles()+requestedModels.size(),float(std::min(dt,0.25)))){input.action=actor::Action::Extension;input.argument=*command;break;}
         if(uiCommand){input.action=actor::Action::Extension;input.argument=*uiCommand;uiCommand.reset();}   // hook 22
         // Hook 21: the server drives this character: look where it looks.
         if(serverDrives(client->predicted().slot))
@@ -1792,7 +1859,7 @@ struct App {
                 if(held("Grapple"))input.buttons|=actor::Grapple;
                 if(held("Glide"))input.buttons|=actor::Glide;
             }
-            if(cinematicActive){input.forward=0;input.right=0;input.buttons&=uint32_t(actor::WeaponMask);}   // hook 14: a cutscene plays
+            if(cinematicActive||opening){input.forward=0;input.right=0;input.buttons&=uint32_t(actor::WeaponMask);}   // hook 14: a cutscene plays
             // Testing (screenshots): AIVERSE_FPS_WATCH=1 turns the view to the nearest living remote character.
             static const bool watchRemote=std::getenv("AIVERSE_FPS_WATCH")!=nullptr;
             if(watchRemote) {
@@ -1828,6 +1895,9 @@ struct App {
             }
             sentYaw=aimYaw;sentPitch=aimPitch;
             input.yaw=fromQ16(int64_t(aimYaw*65536));input.pitch=fromQ16(int64_t(aimPitch*65536));
+            int32_t pace=1000;   // hook 46
+            for(const auto& e:actor::actorClientExtensions())if(e.movePace&&extensionActive(e.name))pace=std::min(pace,e.movePace(client->predicted().slot));
+            client->setPace(pace);
             if(client->submit(input)){
                 fireQueued=jumpQueued=false;
                 input.action=actor::Action::None;
@@ -1842,7 +1912,9 @@ struct App {
             (void)streamedScene->collectRetired(device);
         if(staticGeometry.pendingGpuRetirements()!=0)
             (void)staticGeometry.collectRetired(device);
+        frameLog.part("simulation");
         device.beginFrame(platform::framebufferWidth(),platform::framebufferHeight());
+        frameLog.part("wait");
         // GPU query belongs to this FPS frame's command buffer. Unsupported
         // backends transparently use measured CPU callback time only.
         horizonFrameTiming.begin(device,streamedScene.get());
@@ -2348,8 +2420,11 @@ struct App {
             if(hud.status.empty())hud.status=lan.status;
 #endif
             hud.slots.resize(std::min<size_t>(config.weapons.size(),8));
-            for(size_t i=0;i<hud.slots.size();++i)
-                hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),weaponLook(i).getStr("icon"),(actor.owned&(1u<<i))!=0,armed&&i==actor.weaponIndex};
+            for(size_t i=0;i<hud.slots.size();++i) {
+                const bool inHand=i==actor.weaponIndex;   // the others keep their rounds in storedAmmo (four slots)
+                hud.slots[i]={int(i+1),lang.tr(config.weapons[i].nameKey),weaponLook(i).getStr("icon"),(actor.owned&(1u<<i))!=0,armed&&inHand,
+                              inHand?actor.ammo:i<4?actor.storedAmmo[i]:0,inHand?actor.reserve:i<4?actor.storedReserve[i]:0};
+            }
             hud.lines.assign(extensionLines.begin(),extensionLines.end());
             hudHandle.DirtyAllVariables();
             // Lua UI logic (sprite animations, eases): the HUD may define on_hud_update(dt, state); state mirrors the data
@@ -2364,6 +2439,7 @@ struct App {
                     state.set("current",Json::number(int64_t(hud.armed?int(actor.weaponIndex):-1)));
                     state.set("selected",Json::number(int64_t(actor.weaponIndex)));   // the chosen slot even when it is empty (fists)
                     state.set("slots",std::move(slots));
+                    state.set("opening",Json::fromBool(opening));   // hook 45
                     state.set("loading",Json::number(int64_t(renderer.pendingPipelineCompiles()+requestedModels.size())));   // hook 40
                     state.set("ext",std::move(extensionValues));
                     lua_pushnumber(gameUiLua,lua_Number(dt));ui::luaPushJson(gameUiLua,state);
@@ -2458,7 +2534,10 @@ struct App {
         actor::view::drawLastStandingHud(lang,client->snapshot(),actor,config);
         ui::drawRaceHud(lang,client->snapshot().race,client->snapshot().tick,config.tickRate);
         if(projectHud){gameUi.update();gameUi.render();}   // hook 13: under the ImGui crosshair and debug windows
-        gui.render();device.endPass();device.endFrame();
+        gui.render();device.endPass();
+        frameLog.part("draw");
+        device.endFrame();
+        frameLog.part("submit");
         horizonFrameTiming.finish(streamedScene.get(),frameStarted);
     }
     void shutdown(gfx::Device& device) {
