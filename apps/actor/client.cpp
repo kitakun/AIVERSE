@@ -157,7 +157,7 @@ struct App {
     platform::ContentReader contentReader;
     render::GeometryScene staticGeometry;
     roads::RoadView roads;bool hasRoads=false;   // map "roadNetwork": the shared spline road view (engine/roads, docs/roads.md)
-    render::Renderer3D renderer;render::Prisma prisma;Json postfx;render::ImGuiLayer gui;render::Mesh cube;
+    render::Renderer3D renderer;render::Prisma prisma;Json postfx;float uiBend=0;render::ImGuiLayer gui;render::Mesh cube;
     // Hook 13: the project's own HUD. When the game ships ui/hud.rml it is drawn with RmlUi (+ Lua) over the scene and
     // fed by the data model "hud" below; the ImGui status window is then a debug view (AIVERSE_ACTOR_DEBUG_HUD=1).
     struct HudSlot { int key=0; Rml::String name,icon; bool owned=false,current=false; int ammo=0,reserve=0; };
@@ -302,6 +302,7 @@ struct App {
             return platform::readContentFile(root+"/"+path,out);
         };
         if(!gameUi.init(device,"fonts/ui.ttf",reader)){std::fprintf(stderr,"actor client: ui/hud.rml: UI layer init failed\n");return;}
+        gameUi.setBend(uiBend);
         gameUiLua=luaL_newstate();
         ui::luaSandbox(gameUiLua,reader,{"ui/","engine/ui/lib/"});
         gameUi.attachLua(gameUiLua);
@@ -720,6 +721,7 @@ struct App {
     }
     // Hook 38: the curved black border (postfx lensDistortion "bounce") hangs on a loose spring: turning and moving set it off.
     float shoulderHeight=0,shoulderAbove=0;
+    float filmMargin=0,extensionGlare=0;
     float edgeYaw=0,edgePitch=0;render::float2 edgeAt{0,0},edgeSpeed{0,0};
     void swayScreenEdge(float dt,render::float3 velocity) {
         dt=std::clamp(dt,1e-4f,.05f);
@@ -731,6 +733,8 @@ struct App {
         edgeSpeed.x+=((pull.x-edgeAt.x)*stiff-edgeSpeed.x*loose)*dt;edgeSpeed.y+=((pull.y-edgeAt.y)*stiff-edgeSpeed.y*loose)*dt;
         edgeAt.x+=edgeSpeed.x*dt;edgeAt.y+=edgeSpeed.y*dt;
         prisma.setEdgeSway(edgeAt);
+        filmMargin=std::clamp(filmMargin+(cinematicActive?dt:-dt)/.5f,0.f,1.f);   // a cutscene: wider black edges above and below
+        prisma.setFilmMargin(filmMargin*filmMargin*(3-2*filmMargin));
     }
     // Hook 29: a model's materials with every emissive part black, for placements with glow = false. Emission below zero takes away
     // the paint and the light on exactly the parts that would glow, also where a texture says which those are.
@@ -2389,10 +2393,11 @@ struct App {
             else box(projectile.pos,{0.15f,0.15f,0.15f},projectile.kind?render::float4{0.2f,0.3f,0.15f,1}:render::float4{1,0.8f,0.2f,1});
         }
         if(client->snapshot().match.planted)box(client->snapshot().match.bombPos,{0.4f,0.3f,0.3f},{1,0.2f,0.1f,1});
+        extensionGlare=0;   // hook 48
         for(const auto& e:actor::actorClientExtensions())if(e.draw&&extensionActive(e.name)) {
             actor::ClientDrawContext dc;dc.dt=float(dt);dc.tick=client->snapshot().tick;dc.slot=actor.slot;dc.origin=origin;dc.observer=actor.pos;dc.box=box;
             {const auto e=cam.eye();const auto fixed=[](float v){return fromQ16(int64_t(std::llround(double(v)*65536)));};
-             dc.eye=Vec3{}-world::relativeTo(Vec3{},origin,32)+Vec3{fixed(e.x),fixed(e.y),fixed(e.z)};}dc.lighting=&renderer.lighting;
+             dc.eye=Vec3{}-world::relativeTo(Vec3{},origin,32)+Vec3{fixed(e.x),fixed(e.y),fixed(e.z)};}dc.lighting=&renderer.lighting;dc.glare=&extensionGlare;
             uint64_t extensionModelId=0x45580000ull;
             dc.characterAt=[&](uint8_t slot,Vec3& feet,float& yaw){
                 for(const auto& c:client->snapshot().characters)if(c.slot==slot&&c.health>0) {
@@ -2449,7 +2454,7 @@ struct App {
         for(const auto& c:client->snapshot().lastStanding.crates)box(c,{1.2f,1.2f,1.2f},{0.95f,0.6f,0.1f,1});
         genericSceneView.submitPackets(renderer,worldPackets);
         gfx::PassDesc pass;pass.clearColor[0]=0.2f;pass.clearColor[1]=0.28f;pass.clearColor[2]=0.36f;
-        swayScreenEdge(float(dt),visual(actor.velocity));
+        swayScreenEdge(float(dt),visual(actor.velocity));prisma.setGlare(extensionGlare);
         prisma.collectGpuRetirements();renderer.render(pass,&prisma);
         if(fxOriginReady) fxScene.render(renderer.lighting,renderer.viewProj(),cam,&renderer);
         renderer.resolvePrisma();
@@ -2639,7 +2644,7 @@ void configureProject(App& app,const std::string& project,const actor::Project& 
     app.rules=data.rules;
     app.map=data.map;
     app.config=actor::readConfig(app.rules);
-    app.hapticsBlock=data.manifest["haptics"];app.postfx=data.manifest["postfx"];
+    app.hapticsBlock=data.manifest["haptics"];app.postfx=data.manifest["postfx"];app.uiBend=float(data.manifest["ui"]["bend"].toDouble(0));
 }
 void openLocalAuthority(App& app) {
     app.server=std::make_unique<net::authority::Server>(app.rules,app.map,app.seed,app.contentReader);

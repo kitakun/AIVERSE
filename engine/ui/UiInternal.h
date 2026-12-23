@@ -24,6 +24,8 @@ public:
     bool init(gfx::Device& dev);
     void shutdown();
     void beginFrame(int fbW, int fbH);
+    void setBend(float k) { bend_ = k; }          // UiLayer::setBend
+    void unbend(float& x, float& y) const;        // a point on the screen -> where the layout has it
     void setDynamicTexture(const std::string& name, gfx::TextureHandle tex, int w, int h, bool renderTarget);
     bool usesDynamicTexture(const std::string& name) const;
     // Linear blending (UiLinear.h): images become RGBA8_sRGB premultiplied in linear light and the linear
@@ -85,6 +87,8 @@ private:
     float proj_[16] = {};
     float transform_[16] = {};
     bool hasTransform_ = false;
+    void bend(float& x, float& y) const;
+    float bend_ = 0;
     bool scissorOn_ = false;
     Rml::Rectanglei scissor_;
     bool maskOn_ = false;

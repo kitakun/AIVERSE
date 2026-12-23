@@ -4969,7 +4969,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
             break;
         case PrismaType::ColorGrade: {
             mask |= kPfGrade;
-            const float exposure = std::exp2(e->get("exposure"));
+            const float exposure = std::exp2(e->get("exposure") + glare_);
             const float ex = hdrFrame_ ? 1.0f : exposure;
             if (hdrFrame_) u.filt[2] = exposure;
             const float t = e->get("temperature"), ti = e->get("tint");
@@ -4979,7 +4979,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
             const float* li = e->color("lift");
             const float* ga = e->color("gamma");
             const float* gn = e->color("gain");
-            for (int i = 0; i < 3; ++i) { u.lift[i] = li[i]; u.gamma[i] = 1.0f / std::max(ga[i], 0.05f); u.gain[i] = gn[i]; }
+            for (int i = 0; i < 3; ++i) { u.lift[i] = li[i] + 0.05f * std::max(glare_, 0.0f); u.gamma[i] = 1.0f / std::max(ga[i], 0.05f); u.gain[i] = gn[i]; }
             u.grade0[1] = e->get("contrast");
             u.grade0[2] = e->get("saturation");
             break;
@@ -5052,6 +5052,7 @@ void Prisma::resolve(gfx::Device& dev, const gfx::PassDesc& out, const PostFrame
             float lensScale = e->get("scale");
             if (e->get("autoScale") > 0.5f) lensScale = std::clamp(std::max(lensScale, prismaLensAutoScale(e->get("distortion"))), 0.5f, 2.0f);
             put(u.distort0, e->get("distortion"), e->get("panini"), lensScale, float(compW) / float(compH));
+            u.lut[3] = e->get("filmMargin") * std::clamp(filmMargin_, 0.0f, 1.0f);
             const float bounce = e->get("bounce");
             const auto packed = [&](float v) { return std::floor((std::clamp(v * bounce, -1.0f, 1.0f) + 1.0f) * 2047.0f); };
             put(u.distort1, tanX, tanY, e->get("chromatic"), bounce > 0 ? packed(edgeSway_.x) * 4096.0f + packed(edgeSway_.y) : 0.0f);

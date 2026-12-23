@@ -617,7 +617,7 @@ inline const char* kFxaa = R"(
 //   filt    -, -, -, grain size              vig     vignette colour rgb, aberration
 //   bloom   bloom tint rgb, sharpen amount   shafts  shafts colour rgb, LUT intensity
 //   tilt    focus, width, falloff, -          fade    colour rgb, amount
-//   lut     size N, flipY, bloom as light, -               lbox    colour rgb, bars height
+//   lut     size N, flipY, bloom as light, film margin               lbox    colour rgb, bars height
 // Textures: 0 scene, 1 bloom, 2 tilt-shift blur, 3 sun shafts, 4 LUT.
 AIVERSE_WEB_SHADER_SOURCE(kCompositeHelpers,
     R"(
@@ -716,7 +716,7 @@ AIVERSE_WEB_SHADER_SOURCE(kComposite,
     float pfEdgeMask = 1.0;
 #ifdef PF_DISTORT
     sp = pfLensDistort(sp, distort0, distort1);
-    pfEdgeMask = step(0.0, sp.x) * step(sp.x, 1.0) * step(0.0, sp.y) * step(sp.y, 1.0);
+    pfEdgeMask = step(0.0, sp.x) * step(sp.x, 1.0) * step(lut.w, sp.y) * step(sp.y, 1.0 - lut.w);
 #endif
 #ifdef PF_HAZE
     {

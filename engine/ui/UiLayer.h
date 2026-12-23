@@ -43,6 +43,9 @@ public:
     // Embedded targets: framebuffer pixels and pixels per dp; zero sizes restore the window.
     void setViewport(int width, int height, float density);
     void shutdown();
+    // Draws everything as if on a curved (convex) screen: 0 flat, 0.15 clearly bent, at most 0.4. Corners move inwards, the pointer
+    // follows. Elements bend at their vertices: text and small pictures look right, a cover of the whole screen must reach ~20% beyond it.
+    void setBend(float amount);
 
     // Returns true when the UI consumed the event (the pointer is over an interactive element, or a
     // text field has focus); the game should then ignore it.

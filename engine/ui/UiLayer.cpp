@@ -508,7 +508,9 @@ bool UiLayer::processEvent(const platform::Event& e) {
     Impl& m = *impl_;
     Rml::Context& c = *m.context;
     const float s = platform::dpiScale();
-    const int x = int(e.x * s), y = int(e.y * s), mods = toRmlMods(e.mods);
+    float px = float(e.x) * s, py = float(e.y) * s;
+    m.renderer.unbend(px, py);
+    const int x = int(px), y = int(py), mods = toRmlMods(e.mods);
     switch (e.type) {
     case EventType::MouseMove: return !c.ProcessMouseMove(x, y, mods);
     case EventType::MouseDown:
@@ -679,6 +681,10 @@ bool UiLayer::touchScrolling() const {
 }
 
 ScreenReader& UiLayer::screenReader() { return impl_->reader; }
+
+void UiLayer::setBend(float amount) {
+    if (impl_) impl_->renderer.setBend(std::clamp(amount, 0.0f, 0.4f));
+}
 
 bool UiLayer::setLinearBlending(bool on) {
     if (!impl_) return false;

@@ -287,6 +287,7 @@ std::vector<PrismaTypeDef> buildCatalog() {
         num("scale", 1.0f, 0.5f, 2, "zoom to hide the black edges", "Масштаб"),
         num("chromatic", 0.0f, 0, 1, "colour fringe that grows with distortion", "Цветная кайма"),
         num("bounce", 0.0f, 0, 1, "how much the bent corners follow Prisma::setEdgeSway (0 = they stand still)", "Качание углов"),
+        num("filmMargin", 0.0f, 0, 0.4f, "share of the height that turns black above and below while Prisma::setFilmMargin is 1 (cutscenes)", "Поля кино"),
         flag("autoScale", false, "barrel distortion: zoom just enough to keep the frame corners inside the image (scale is the minimum)", "Авто-масштаб без чёрных углов")}});
     c.push_back({T::AnamorphicStreaks, "anamorphicStreaks", "Анаморфные блики",
         "Long horizontal light streaks from bright pixels (anamorphic lens look).", C::Heavy, kMed, {

@@ -388,6 +388,12 @@ public:
     // Which way the corners of lensDistortion "bounce" lean, -1..1 each; the caller animates it.
     void setEdgeSway(float2 sway) { edgeSway_=sway; }
     float2 edgeSway_{0,0};
+    // A film's black margins above and below, 0..1 of lensDistortion "filmMargin"; they follow the bent edge. The caller animates it.
+    void setFilmMargin(float amount) { filmMargin_=amount; }
+    float filmMargin_=0;
+    // Dazzled eyes: stops on top of colorGrade "exposure" for the coming frames; the caller animates it. Nothing without a colorGrade.
+    void setGlare(float stops) { glare_=stops; }
+    float glare_=0;
     void setLocalFogTime(double seconds) { fogTime_=seconds; }
     void setLocalFog(LocalFogSettings s) { fogSettings_=s; }
     // One-shot external world-space scene radiance contribution. The caller

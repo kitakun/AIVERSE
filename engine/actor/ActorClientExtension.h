@@ -88,6 +88,8 @@ struct ClientDrawContext {
     // Hook 15c: the frame's scene lighting (fog, sun, sky / ground ambient), staged before the frame renders; an extension
     // may change it every frame (e.g. no fog in space). Null in hosts without a renderer. Include engine/render/Renderer3D.h.
     render::Lighting* lighting=nullptr;
+    // Hook 48: stops of brightness on top of the finished picture (dazzled eyes), 0 every frame; needs postfx "colorGrade". Null like `lighting`.
+    float* glare=nullptr;
     void model(const ClientModelPlacement& placement) const {if(placeModel)placeModel(placement);}
     void light(const ClientLight& l) const {if(placeLight)placeLight(l);}
     void bounds(const world::Bounds& b,render::float4 color) const {

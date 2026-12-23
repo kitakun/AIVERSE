@@ -24,10 +24,17 @@ const char* kVS = R"(
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec4 a_col;
 layout(location = 2) in vec2 a_uv;
-layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; };
+layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; vec4 u_bend; };
 out vec2 v_uv;
 out vec4 v_col;
-void main() { v_uv = vec2(a_uv.x, u_tr.w > 0.5 ? 1.0 - a_uv.y : a_uv.y); v_col = a_col; gl_Position = u_mvp * vec4(a_pos + u_tr.xy, 0.0, 1.0); }
+// A curved screen (UiLayer::setBend): u_bend = (k, aspect). The inverse of c * (1 + k r2), two steps are enough for k < 0.4.
+vec4 bent(vec4 p) {
+    if (u_bend.x <= 0.0) return p;
+    vec2 c = p.xy / p.w, o = c;
+    for (int i = 0; i < 2; ++i) { vec2 a = o * vec2(u_bend.y, 1.0); o = c / (1.0 + u_bend.x * dot(a, a) / (u_bend.y * u_bend.y + 1.0)); }
+    return vec4(o * p.w, p.zw);
+}
+void main() { v_uv = vec2(a_uv.x, u_tr.w > 0.5 ? 1.0 - a_uv.y : a_uv.y); v_col = a_col; gl_Position = bent(u_mvp * vec4(a_pos + u_tr.xy, 0.0, 1.0)); }
 )";
 const char* kFS = R"(
 uniform sampler2D tex0;
@@ -42,11 +49,17 @@ void main() {
 const char* kMSL = AIVERSE_MSL_SOURCE(R"(
 #include <metal_stdlib>
 using namespace metal;
-struct U0 { float4x4 mvp; float4 tr; };
+struct U0 { float4x4 mvp; float4 tr; float4 bend; };
 struct VIn { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; float2 uv [[attribute(2)]]; };
 struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
+static float4 bent(float4 p, float4 bend) {
+    if (bend.x <= 0.0) return p;
+    float2 c = p.xy / p.w, o = c;
+    for (int i = 0; i < 2; ++i) { float2 a = o * float2(bend.y, 1.0); o = c / (1.0 + bend.x * dot(a, a) / (bend.y * bend.y + 1.0)); }
+    return float4(o * p.w, p.zw);
+}
 vertex VOut vs_main(VIn in [[stage_in]], constant U0& u [[buffer(1)]]) {
-    VOut o; o.pos = u.mvp * float4(in.pos + u.tr.xy, 0.0, 1.0); o.uv = float2(in.uv.x, u.tr.w > 0.5 ? 1.0 - in.uv.y : in.uv.y); o.col = in.col; return o;
+    VOut o; o.pos = bent(u.mvp * float4(in.pos + u.tr.xy, 0.0, 1.0), u.bend); o.uv = float2(in.uv.x, u.tr.w > 0.5 ? 1.0 - in.uv.y : in.uv.y); o.col = in.col; return o;
 }
 fragment float4 fs_main(VOut in [[stage_in]], texture2d<float> tex0 [[texture(0)]], sampler s0 [[sampler(0)]]) {
     float4 c = in.col * tex0.sample(s0, in.uv);
@@ -63,20 +76,27 @@ const char* kLinVS = R"(
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec4 a_col;
 layout(location = 2) in vec2 a_uv;
-layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; };
+layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; vec4 u_bend; };
 out vec2 v_uv;
 out vec4 v_col;
+// A curved screen (UiLayer::setBend): u_bend = (k, aspect). The inverse of c * (1 + k r2), two steps are enough for k < 0.4.
+vec4 bent(vec4 p) {
+    if (u_bend.x <= 0.0) return p;
+    vec2 c = p.xy / p.w, o = c;
+    for (int i = 0; i < 2; ++i) { vec2 a = o * vec2(u_bend.y, 1.0); o = c / (1.0 + u_bend.x * dot(a, a) / (u_bend.y * u_bend.y + 1.0)); }
+    return vec4(o * p.w, p.zw);
+}
 vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
 void main() {
     v_uv = vec2(a_uv.x, u_tr.w > 0.5 ? 1.0 - a_uv.y : a_uv.y);
     vec3 s = a_col.a > 0.0 ? clamp(a_col.rgb / a_col.a, 0.0, 1.0) : vec3(0.0);
     v_col = vec4(toLinear(s) * a_col.a, a_col.a);
-    gl_Position = u_mvp * vec4(a_pos + u_tr.xy, 0.0, 1.0);
+    gl_Position = bent(u_mvp * vec4(a_pos + u_tr.xy, 0.0, 1.0));
 }
 )";
 const char* kLinFS = R"(
 uniform sampler2D tex0;
-layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; };
+layout(std140) uniform U0 { mat4 u_mvp; vec4 u_tr; vec4 u_bend; };
 in vec2 v_uv;
 in vec4 v_col;
 out vec4 o_color;
@@ -93,13 +113,19 @@ void main() {
 const char* kLinMSL = AIVERSE_MSL_SOURCE(R"(
 #include <metal_stdlib>
 using namespace metal;
-struct U0 { float4x4 mvp; float4 tr; };
+struct U0 { float4x4 mvp; float4 tr; float4 bend; };
 struct VIn { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; float2 uv [[attribute(2)]]; };
 struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
 static float3 toLinear(float3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4)), step(float3(0.04045), c)); }
+static float4 bent(float4 p, float4 bend) {
+    if (bend.x <= 0.0) return p;
+    float2 c = p.xy / p.w, o = c;
+    for (int i = 0; i < 2; ++i) { float2 a = o * float2(bend.y, 1.0); o = c / (1.0 + bend.x * dot(a, a) / (bend.y * bend.y + 1.0)); }
+    return float4(o * p.w, p.zw);
+}
 vertex VOut vs_main(VIn in [[stage_in]], constant U0& u [[buffer(1)]]) {
     VOut o;
-    o.pos = u.mvp * float4(in.pos + u.tr.xy, 0.0, 1.0);
+    o.pos = bent(u.mvp * float4(in.pos + u.tr.xy, 0.0, 1.0), u.bend);
     o.uv = float2(in.uv.x, u.tr.w > 0.5 ? 1.0 - in.uv.y : in.uv.y);
     float3 s = in.col.a > 0.0 ? clamp(in.col.rgb / in.col.a, 0.0, 1.0) : float3(0.0);
     o.col = float4(toLinear(s) * in.col.a, in.col.a);
@@ -289,7 +315,8 @@ void UiRenderer::RenderGeometry(Rml::CompiledGeometryHandle handle, Rml::Vector2
     gfx::TextureHandle tex = white_;
     bool decode = false;
     if (texture && texture <= texs_.size() && texs_[texture - 1].tex.valid()) { tex = texs_[texture - 1].tex; decode = !texs_[texture - 1].linear; }
-    struct { float mvp[16]; float tr[4]; } u{};
+    struct { float mvp[16]; float tr[4]; float bend[4]; } u{};
+    u.bend[0] = bend_; u.bend[1] = fbH_ > 0 ? float(fbW_) / float(fbH_) : 1.0f;
     if (hasTransform_) mul(proj_, transform_, u.mvp);
     else std::memcpy(u.mvp, proj_, sizeof u.mvp);
     u.tr[0] = translation.x; u.tr[1] = translation.y;
@@ -409,8 +436,34 @@ void UiRenderer::applyScissor() {
     if (!scissorOn_ && !maskOn_) { dev_->setScissor({}); return; }
     Rml::Rectanglei r = scissorOn_ ? scissor_ : mask_;
     if (scissorOn_ && maskOn_) r = r.Intersect(mask_);
+    if (bend_ > 0 && fbW_ > 0 && fbH_ > 0) {   // the bounds of the bent rectangle
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (int i = 0; i < 9; ++i) {   // corners and the middles of the sides
+            float x = float(r.Left()) + float(r.Width()) * float(i % 3) * 0.5f, y = float(r.Top()) + float(r.Height()) * float(i / 3) * 0.5f;
+            bend(x, y);
+            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+        }
+        r = Rml::Rectanglei::FromCorners({int(std::floor(x0)), int(std::floor(y0))}, {int(std::ceil(x1)), int(std::ceil(y1))});
+    }
     // the RHI treats w == 0 as "disabled": keep empty regions clipping (at most one pixel shows)
     dev_->setScissor({r.Left(), r.Top(), std::max(r.Width(), 1), std::max(r.Height(), 1)});
+}
+
+void UiRenderer::bend(float& x, float& y) const {
+    const float w = float(fbW_), h = float(fbH_), aspect = w / h, cx = x / w * 2 - 1, cy = y / h * 2 - 1;
+    float ox = cx, oy = cy;
+    for (int i = 0; i < 2; ++i) {
+        const float d = 1 + bend_ * (ox * ox * aspect * aspect + oy * oy) / (aspect * aspect + 1);
+        ox = cx / d; oy = cy / d;
+    }
+    x = (ox + 1) * 0.5f * w; y = (oy + 1) * 0.5f * h;
+}
+
+void UiRenderer::unbend(float& x, float& y) const {
+    if (bend_ <= 0 || fbW_ <= 0 || fbH_ <= 0) return;
+    const float w = float(fbW_), h = float(fbH_), aspect = w / h, cx = x / w * 2 - 1, cy = y / h * 2 - 1;
+    const float d = 1 + bend_ * (cx * cx * aspect * aspect + cy * cy) / (aspect * aspect + 1);
+    x = (cx * d + 1) * 0.5f * w; y = (cy * d + 1) * 0.5f * h;
 }
 
 void UiRenderer::EnableClipMask(bool enable) {
