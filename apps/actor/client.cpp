@@ -206,8 +206,8 @@ struct App {
                     fx::SpectraFxEntityEffects::Pose muzzle=pose;
                     if(c.slot!=local.slot || localThirdPerson) {
                         // Third person: at the weapon's barrel, along the aim.
-                        const float a=c.slot==local.slot?look.yaw*6.28318530718f:float(c.yaw.toDouble())*6.28318530718f;
-                        const float p=c.slot==local.slot?look.pitch*6.28318530718f:float(c.pitch.toDouble())*6.28318530718f;
+                        const float a=c.slot==local.slot?sentYaw*6.28318530718f:float(c.yaw.toDouble())*6.28318530718f;
+                        const float p=c.slot==local.slot?sentPitch*6.28318530718f:float(c.pitch.toDouble())*6.28318530718f;
                         const auto weaponAt=weaponPoseFor(c,pose.position,a,p);
                         muzzle={weaponAt.muzzle,weaponAt.aim};
                     } else
@@ -463,11 +463,12 @@ struct App {
     // Same body transform as the character draw, for effects that run before it.
     WeaponPose weaponPoseFor(const actor::CharacterSnapshot& c,render::float3 position,float yaw,float pitch) {
         const auto found=characterEntities.find(c.slot);
+        const float bodyYaw=c.slot==client->predicted().slot?ownBodyYaw()*6.28318530718f:yaw;   // the hand belongs to the body, the shot to the aim
         if(const auto* body=characterLook(c.slot);body&&body->weaponBone>=0&&found!=characterEntities.end()) {
             const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
             if(posed&&posed->valid&&size_t(body->weaponBone)<posed->matrices.size()) {
                 // Rigs carry unit scales on their bones: keep the hand's place and direction only.
-                const auto hand=render::mat4::translate(position+render::float3{0,body->heightOffset,0})*render::mat4::rotateY(yaw)
+                const auto hand=render::mat4::translate(position+render::float3{0,body->heightOffset,0})*render::mat4::rotateY(bodyYaw)
                     *render::mat4::scale({body->scale,body->scale,body->scale})*posed->matrices[size_t(body->weaponBone)];
                 const auto at=hand.transformPoint({0,0,0});
                 const auto x=render::normalize(hand.transformDir({1,0,0})),y=render::normalize(hand.transformDir({0,1,0})),z=render::normalize(hand.transformDir({0,0,1}));
@@ -482,7 +483,7 @@ struct App {
             const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
             if(posed && posed->valid && size_t(weaponBone)<posed->matrices.size()) {
                 auto world=render::mat4::translate(position+render::float3{0,characterHeightOffset,0})
-                    *render::mat4::rotateY(yaw)*render::mat4::scale({characterScale,characterScale,characterScale});
+                    *render::mat4::rotateY(bodyYaw)*render::mat4::scale({characterScale,characterScale,characterScale});
                 if(config.locomotion) {
                     const auto& traversal=characterPresentation.get<Traversal>(found->second);
                     if(traversal.wall>0 || traversal.pull>0)world=world*traversal.body();
@@ -675,6 +676,34 @@ struct App {
     bool serverDrives(uint8_t slot) const {
         for(const auto& e:actor::actorClientExtensions())if(e.followsBody&&extensionActive(e.name)&&e.followsBody(slot))return true;
         return false;
+    }
+    // The way the own body is drawn: with the camera, or where the server's bot turns it.
+    float drivenYaw=0,drivenReach=8;
+    float ownBodyYaw() const {return serverDrives(client->predicted().slot)?drivenYaw:look.yaw;}
+    // Yaw and pitch (turns) that put the crosshair of the raised shoulder camera on what the bot aims at. Without a near target the point
+    // lies a few metres ahead of it, so the view shows the floor in front and not the ceiling.
+    std::pair<float,float> drivenView(const actor::CharacterSnapshot& self,float dt) {
+        constexpr float kTurn=6.28318530718f,kNear=4,kFar=14;
+        const float yaw=float(self.yaw.toDouble())*kTurn,pitch=float(self.pitch.toDouble())*kTurn;
+        const render::float3 ahead{std::sin(yaw)*std::cos(pitch),std::sin(pitch),std::cos(yaw)*std::cos(pitch)};
+        const float eye=float(actor::stanceHeight(self,config.motor).toDouble())-0.1f;
+        const auto fixed=[](float n){return fromQ16(int64_t(std::lround(double(n)*kQ16One)));};
+        const auto hit=geometry.cast(self.pos+Vec3{{},fixed(eye),{}},{fixed(ahead.x*kFar),fixed(ahead.y*kFar),fixed(ahead.z*kFar)});
+        float reach=hit.hit?kFar*float(hit.fraction.toDouble()):kFar;
+        bool atSomebody=false;
+        for(const auto& other:client->snapshot().characters) {
+            if(other.slot==self.slot||other.health<=0)continue;
+            const auto way=visual(other.pos-self.pos)+render::float3{0,1.2f-eye,0};
+            const float along=render::dot(way,ahead);
+            if(along>1&&render::length(way-ahead*along)<1){reach=std::min(reach,along);atSomebody=true;}
+        }
+        drivenReach+=(std::clamp(reach,kNear,kFar)-drivenReach)*(1.f-std::exp(-dt*4.f));
+        const float side=(shoulder.left?1.f:-1.f)*shoulder.profile.shoulder,heading=look.yaw*kTurn;
+        const render::float3 pivot{std::cos(heading)*side,(shoulderHeight>0?shoulderHeight:shoulder.profile.height)+shoulderAbove,-std::sin(heading)*side};
+        const auto way=render::float3{0,eye,0}+ahead*drivenReach-pivot;
+        // A bot may stare straight up or down at a point it stands on; with nobody there the view stays between a look at the floor and level.
+        const float tilt=std::atan2(way.y,std::hypot(way.x,way.z))/kTurn;
+        return {std::atan2(way.x,way.z)/kTurn,atSomebody?std::clamp(tilt,-.12f,.08f):std::clamp(tilt,-.07f,-.015f)};
     }
     // Its keys are not ours, so prediction would stand it up and stop it between two snapshots: show it between the last two instead.
     void followSnapshots(actor::CharacterSnapshot& actor,double dt) const {
@@ -1836,9 +1865,11 @@ struct App {
         if(serverDrives(client->predicted().slot))
             for(const auto& self:client->snapshot().characters)if(self.slot==client->predicted().slot&&self.health>0) {
                 const float blend=1.f-std::exp(-float(std::min(dt,0.25))*6.f);
-                float turn=float(self.yaw.toDouble())-look.yaw;turn-=std::round(turn);
-                look.yaw+=turn*blend;look.yaw-=std::floor(look.yaw);
-                look.pitch+=(float(self.pitch.toDouble())*0.5f-look.pitch)*blend;
+                const auto turnTo=[blend](float& yaw,float to){float turn=to-yaw;turn-=std::round(turn);yaw+=turn*blend;yaw-=std::floor(yaw);};
+                turnTo(drivenYaw,float(self.yaw.toDouble()));
+                const auto view=shoulder.enabled?drivenView(self,float(std::min(dt,0.25))):std::pair{float(self.yaw.toDouble()),float(self.pitch.toDouble())*0.5f};
+                turnTo(look.yaw,view.first);
+                look.pitch+=(view.second-look.pitch)*blend;
             }
         framePresses.clear();
         auto held=[&](const char* name){const auto* state=actions.state(name);return state&&state->active;};
@@ -1901,6 +1932,8 @@ struct App {
                     }
                 }
             }
+            if(serverDrives(client->predicted().slot))
+                for(const auto& self:client->snapshot().characters)if(self.slot==client->predicted().slot){aimYaw=float(self.yaw.toDouble());aimPitch=float(self.pitch.toDouble());}
             sentYaw=aimYaw;sentPitch=aimPitch;
             input.yaw=fromQ16(int64_t(aimYaw*65536));input.pitch=fromQ16(int64_t(aimPitch*65536));
             int32_t pace=1000;   // hook 46
@@ -2185,7 +2218,7 @@ struct App {
                         draw.geometry=characterAppearance->geometry;
                     }
                     draw.persistentId=uint64_t(remote.slot);
-                    const float yaw=remote.slot==actor.slot?look.yaw*6.28318530718f:
+                    const float yaw=remote.slot==actor.slot?ownBodyYaw()*6.28318530718f:
                         float(remote.yaw.toDouble()*6.283185307179586);
                     draw.world=render::mat4::translate(position+render::float3{0,characterHeightOffset,0})
                         *render::mat4::rotateY(yaw)
@@ -2374,7 +2407,7 @@ struct App {
                 const auto* posed=characterPresentation.tryGetConst<motionweave::AnimationPoseComponent>(found->second);
                 const int node=body->model->findNode(bone);
                 if(!posed||!posed->valid||node<0||size_t(node)>=posed->matrices.size())return false;
-                if(slot==actor.slot)yaw=look.yaw*6.28318530718f;   // as the body is drawn
+                if(slot==actor.slot)yaw=ownBodyYaw()*6.28318530718f;   // as the body is drawn
                 const auto p=(render::mat4::translate({0,body->heightOffset,0})*render::mat4::rotateY(yaw)*render::mat4::scale({body->scale,body->scale,body->scale})
                     *posed->matrices[size_t(node)]).transformPoint({0,0,0});
                 const auto fixed=[](float v){return fromQ16(int64_t(std::lround(double(v)*65536)));};
