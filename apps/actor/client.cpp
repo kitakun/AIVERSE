@@ -521,7 +521,7 @@ struct App {
                     for(const auto& v:grip.items())if(i<3)at[i++]=-float(v.toDouble(0.0));
                     packet.draw.world=packet.draw.world*render::mat4::translate({at[0],at[1],at[2]});
                 }
-                packet.draw.outline={0.004f,0.004f,0.012f,0.009f};
+                packet.draw.outline={0,0,0,0.009f};
                 batch.add(std::move(packet));
             }
         } else if(kind==0) {
@@ -2161,7 +2161,7 @@ struct App {
                 if(found!=characterEntities.end()) {
                     render::ModelDraw draw;
                     draw.model=drawn;
-                    if(body)draw.outline={0.004f,0.004f,0.012f,0.011f};
+                    if(body)draw.outline={0,0,0,0.011f};
                     // Snapshot owns material/node overrides for the entire
                     // ordered submit; characterModel owns the GPU resources.
                     if(!body && characterAppearance) {
